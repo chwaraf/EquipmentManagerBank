@@ -1332,22 +1332,26 @@ local function HookTooltipRefreshers()
     end
 end
 
-local function UpdateActionButtonEquippedCheck(button)
-    if not button then return end
-    if InCombatLockdown and InCombatLockdown() then return end
+-- Only one action-bar set gets the green check at a time: the best fit.
+-- A set is a candidate when it is fully equipped or within this many
+-- missing pieces of fully equipped.
+local EQUIPPED_CHECK_TOLERANCE = 4
 
-    local setID = GetEquipmentSetIDFromActionButton(button)
-    if not setID or not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetInfo) then
-        if button._embEquippedSetCheck then
-            button._embEquippedSetCheck:Hide()
-        end
-        if button._embEquippedSetCheckOutline then
-            button._embEquippedSetCheckOutline:Hide()
-        end
-        return
+-- Every action-bar button currently known to hold an equipment set.
+-- Keyed by button so the best fit can be picked across all bars at once.
+local equipmentSetButtons = {}
+
+local function HideEquippedCheck(button)
+    if button._embEquippedSetCheck then
+        button._embEquippedSetCheck:Hide()
     end
+    if button._embEquippedSetCheckOutline then
+        button._embEquippedSetCheckOutline:Hide()
+    end
+end
 
-    if not button.CreateTexture then return end
+local function EnsureEquippedCheckTextures(button)
+    if not button.CreateTexture then return nil, nil end
     if not button._embEquippedSetCheckOutline then
         button._embEquippedSetCheckOutline = button:CreateTexture(nil, "OVERLAY")
         button._embEquippedSetCheckOutline:Hide()
@@ -1374,15 +1378,123 @@ local function UpdateActionButtonEquippedCheck(button)
     check:ClearAllPoints()
     check:SetPoint("CENTER", icon, "CENTER", 0, 0)
 
-    local _, _, _, isEquipped, numItems, numEquipped = C_EquipmentSet.GetEquipmentSetInfo(setID)
-    -- Treat up to four changed pieces as a close enough set match for the indicator.
-    local matchesWithTolerance = type(numItems) == "number"
-        and type(numEquipped) == "number"
-        and numItems > 0
-        and (numItems - numEquipped) <= 4
-    local isCloseMatch = (isEquipped and true) or (matchesWithTolerance and true) or false
-    outline:SetShown(isCloseMatch)
-    check:SetShown(isCloseMatch)
+    return outline, check
+end
+
+-- Fit info for one set, or nil when it is not a candidate.
+local function GetSetFitInfo(setID)
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetInfo) then return nil end
+    local ok, _, _, _, isEquipped, numItems, numEquipped = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
+    if not ok then return nil end
+    isEquipped = isEquipped and true or false
+    if type(numItems) ~= "number" or type(numEquipped) ~= "number" or numItems <= 0 then
+        -- No counts available: only an exact match can be a candidate.
+        if not isEquipped then return nil end
+        return { setID = setID, isEquipped = true, numItems = 0, numEquipped = 0, missing = 0, ratio = 1 }
+    end
+    if numEquipped > numItems then numEquipped = numItems end
+    if numEquipped < 0 then numEquipped = 0 end
+    local missing = numItems - numEquipped
+    -- Treat up to four changed pieces as a close enough set match.
+    local isCandidate = isEquipped or missing <= EQUIPPED_CHECK_TOLERANCE
+    if not isCandidate then return nil end
+    return {
+        setID = setID,
+        isEquipped = isEquipped,
+        numItems = numItems,
+        numEquipped = numEquipped,
+        missing = missing,
+        ratio = numEquipped / numItems,
+    }
+end
+
+-- True when candidate is a better fit than currentBest.
+-- Ranking: exact match first, then highest % equipped, then fewest
+-- missing pieces, then most pieces equipped. This keeps one clear
+-- winner even when several sets are within tolerance.
+local function IsBetterFit(candidate, currentBest)
+    if not currentBest then return true end
+    if candidate.isEquipped ~= currentBest.isEquipped then
+        return candidate.isEquipped
+    end
+    if candidate.ratio ~= currentBest.ratio then
+        return candidate.ratio > currentBest.ratio
+    end
+    if candidate.missing ~= currentBest.missing then
+        return candidate.missing < currentBest.missing
+    end
+    if candidate.numEquipped ~= currentBest.numEquipped then
+        return candidate.numEquipped > currentBest.numEquipped
+    end
+    -- Exact tie: pick the lower set ID so the winner is stable.
+    return candidate.setID < currentBest.setID
+end
+
+-- Best-fit set among the sets currently on the action bars, or nil.
+local function FindBestFitSetID()
+    local seen = {}
+    local best = nil
+    for button in pairs(equipmentSetButtons) do
+        local ok, setID = pcall(GetEquipmentSetIDFromActionButton, button)
+        if not ok then setID = nil end
+        if setID and not seen[setID] then
+            seen[setID] = true
+            local fit = GetSetFitInfo(setID)
+            if fit and IsBetterFit(fit, best) then
+                best = fit
+            end
+        end
+    end
+    return best and best.setID or nil
+end
+
+-- Show the green check only on buttons for the single best-fit set.
+local function RefreshAllEquippedChecks()
+    if InCombatLockdown and InCombatLockdown() then return end
+    local bestSetID = FindBestFitSetID()
+
+    -- Snapshot keys: stale buttons are removed while iterating.
+    local buttons = {}
+    for button in pairs(equipmentSetButtons) do
+        table.insert(buttons, button)
+    end
+
+    for _, button in ipairs(buttons) do
+        local ok, setID = pcall(GetEquipmentSetIDFromActionButton, button)
+        if not ok then setID = nil end
+        if not setID or not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetInfo) then
+            equipmentSetButtons[button] = nil
+            HideEquippedCheck(button)
+        else
+            local outline, check = EnsureEquippedCheckTextures(button)
+            if outline and check then
+                local show = (setID == bestSetID)
+                outline:SetShown(show)
+                check:SetShown(show)
+            end
+        end
+    end
+end
+
+local function UpdateActionButtonEquippedCheck(button)
+    if not button then return end
+    if InCombatLockdown and InCombatLockdown() then return end
+
+    local ok, setID = pcall(GetEquipmentSetIDFromActionButton, button)
+    if not ok then setID = nil end
+    if not setID or not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetInfo) then
+        local wasRegistered = equipmentSetButtons[button] ~= nil
+        equipmentSetButtons[button] = nil
+        HideEquippedCheck(button)
+        -- Removing a button can change which set is best fit.
+        if wasRegistered then
+            RefreshAllEquippedChecks()
+        end
+        return
+    end
+
+    equipmentSetButtons[button] = true
+    RefreshAllEquippedChecks()
 end
 
 local function UpdateActionButtonBankMode(button)
