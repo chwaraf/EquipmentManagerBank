@@ -138,6 +138,187 @@ end
 EMB.UnpackLocation = UnpackLocation
 
 -------------------------------------------------------------------------------
+-- Item Identity: random-enchant variants & per-set variant memory
+-------------------------------------------------------------------------------
+-- Random-enchant items ("Ivory Wand of the Eagle" vs "Ivory Wand of the
+-- Elder") share one base item ID, so matching on itemID alone mixes them
+-- up. The equipment set API only exposes base IDs, so variant identity is
+-- derived from item links (ID + display name) and remembered per set.
+
+-- Base item ID from an item link, or nil.
+local function GetItemIDFromLink(link)
+    if type(link) ~= "string" then return nil end
+    return string.match(link, "|Hitem:(%d+)")
+end
+
+-- Variant identity for an item link: base item ID plus the display name
+-- (which includes the random-enchant suffix). Names are read straight from
+-- the link, so no item-info cache lookups are needed. Returns nil when the
+-- link is missing or unreadable; callers then fall back to the item ID.
+local function GetItemVariantKey(link)
+    if type(link) ~= "string" or link == "" then return nil end
+    local itemID = string.match(link, "|Hitem:(%d+)")
+    if not itemID then return nil end
+    local name = string.match(link, "|h%[(.+)%]|h")
+    if not name or name == "" then return nil end
+    return itemID .. "|" .. name
+end
+
+-- Does a bag/bank slot hold the expected item? The variant is verified when
+-- known; without one any copy of the same item ID counts.
+local function SlotHoldsItem(bag, slot, itemID, variantKey)
+    if not bag or not slot or Container.GetItemID(bag, slot) ~= itemID then return false end
+    if variantKey then
+        return GetItemVariantKey(Container.GetItemLink(bag, slot)) == variantKey
+    end
+    return true
+end
+
+-- Does an equipped inventory slot hold the expected item?
+local function InventorySlotHoldsItem(invSlot, itemID, variantKey)
+    if not invSlot or GetInventoryItemID("player", invSlot) ~= itemID then return false end
+    if variantKey then
+        return GetItemVariantKey(GetInventoryItemLink("player", invSlot)) == variantKey
+    end
+    return true
+end
+
+-- Per-set variant memory, stored in SavedVariables. Keyed by player and set
+-- ID because both are only unique per character. Learned from the set's own
+-- bank transfers and equip swaps; closes the gap left by C_EquipmentSet,
+-- which never reveals which variant a set was saved with.
+local function GetVariantMemory()
+    if type(EquipmentManagerBankDB) ~= "table" then return nil end
+    local playerKey = ((UnitName and UnitName("player")) or "?") .. "-" .. ((GetRealmName and GetRealmName()) or "?")
+    local byPlayer = EquipmentManagerBankDB.VariantMemory
+    if type(byPlayer) ~= "table" then
+        byPlayer = {}
+        EquipmentManagerBankDB.VariantMemory = byPlayer
+    end
+    local bySet = byPlayer[playerKey]
+    if type(bySet) ~= "table" then
+        bySet = {}
+        byPlayer[playerKey] = bySet
+    end
+    return bySet
+end
+
+local function RecordSetVariant(setID, invSlot, variantKey)
+    if not setID or not invSlot or not variantKey then return end
+    local bySet = GetVariantMemory()
+    if bySet then
+        bySet[setID] = bySet[setID] or {}
+        bySet[setID][invSlot] = variantKey
+    end
+end
+
+local function GetSetVariant(setID, invSlot)
+    if not setID or not invSlot then return nil end
+    local bySet = GetVariantMemory()
+    local perSet = bySet and bySet[setID]
+    return perSet and perSet[invSlot] or nil
+end
+
+-- Drop remembered variants for sets that no longer exist (IDs can be reused
+-- when sets are recreated).
+local function PruneVariantMemory()
+    local bySet = GetVariantMemory()
+    if not bySet or not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs) then return end
+    local valid = {}
+    for _, setID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
+        valid[setID] = true
+    end
+    for setID in pairs(bySet) do
+        if not valid[setID] then
+            bySet[setID] = nil
+        end
+    end
+end
+
+-- Remember which variant each equipped slot holds for a set right after it
+-- was equipped (the equipment manager resolves variants when swapping).
+local function SnapshotEquippedVariants(setID)
+    if not setID or not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then return end
+    local ok, itemIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
+    if not ok or not itemIDs then return end
+    for invSlot = 1, 19 do
+        local itemID = itemIDs[invSlot]
+        if itemID and itemID > 1 and GetInventoryItemID("player", invSlot) == itemID then
+            local variantKey = GetItemVariantKey(GetInventoryItemLink("player", invSlot))
+            if variantKey then
+                RecordSetVariant(setID, invSlot, variantKey)
+            end
+        end
+    end
+end
+
+-- Equip attribution: the addon remembers which set it last triggered an
+-- equip for, so the EQUIPMENT_SWAP_FINISHED snapshot lands on that set.
+local lastEquipSetID = nil
+local lastEquipSetAt = 0
+
+local function NoteSetEquipIntent(setID)
+    lastEquipSetID = setID
+    lastEquipSetAt = (GetTime and GetTime()) or 0
+end
+
+-- Variant claims from other sets: variants that another set is known to use
+-- (from its own remembered transfers/equips), plus variants currently
+-- sitting where another set recorded an item in a bag or bank slot.
+-- Equipped-slot pointers of other sets are ignored on purpose: equipment
+-- sets only record "equipped when saved", which says nothing about which
+-- variant is equipped now.
+local function GetOtherSetClaimedVariants(setID)
+    local claims = {}
+    if C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs
+        and C_EquipmentSet.GetItemIDs and C_EquipmentSet.GetItemLocations then
+        for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
+            if otherID ~= setID then
+                local ok, itemIDs, locations = pcall(function()
+                    return C_EquipmentSet.GetItemIDs(otherID), C_EquipmentSet.GetItemLocations(otherID)
+                end)
+                if ok and itemIDs and locations then
+                    for invSlot = 1, 19 do
+                        local itemID = itemIDs[invSlot]
+                        if itemID and itemID > 1 then
+                            local loc = locations[invSlot]
+                            if loc and loc > 1 then
+                                local isPlayer, isBank, isBags, slot, bag, bankBag = UnpackLocation(loc)
+                                if not isPlayer and slot then
+                                    local link = nil
+                                    if isBank then
+                                        link = Container.GetItemLink(bankBag or bag, slot)
+                                    elseif isBags then
+                                        link = Container.GetItemLink(bag, slot)
+                                    end
+                                    if link and GetItemIDFromLink(link) == itemID then
+                                        local variantKey = GetItemVariantKey(link)
+                                        if variantKey then
+                                            claims[variantKey] = true
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local bySet = GetVariantMemory()
+    if bySet then
+        for otherID, perSet in pairs(bySet) do
+            if otherID ~= setID then
+                for _, variantKey in pairs(perSet) do
+                    claims[variantKey] = true
+                end
+            end
+        end
+    end
+    return claims
+end
+
+-------------------------------------------------------------------------------
 -- Bank State Tracking & Bag Enumeration
 -------------------------------------------------------------------------------
 
@@ -281,130 +462,178 @@ local function GetSetItems(setID)
         return items
     end
 
-    local itemIDs = C_EquipmentSet.GetItemIDs(setID)
-    local locations = C_EquipmentSet.GetItemLocations and C_EquipmentSet.GetItemLocations(setID)
-    if not itemIDs then return items end
+    local okIDs, itemIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
+    if not okIDs or not itemIDs then return items end
+    local locations = nil
+    if C_EquipmentSet.GetItemLocations then
+        local okLocs, locs = pcall(C_EquipmentSet.GetItemLocations, setID)
+        if okLocs then locations = locs end
+    end
 
     local usedBagSlots = {} -- prevent double-matching identical items to same physical slot
+    local claims = nil -- lazy: variants claimed by other sets
 
     for invSlot = 1, 19 do
         local itemID = itemIDs[invSlot]
         if itemID and itemID > 1 then
-            local found = false
-            local loc = locations and locations[invSlot]
+            local expectedVariant = GetSetVariant(setID, invSlot)
+            local candidates = {}
 
-            -- 1. Check packed location if valid
+            -- 1. The bag/bank slot (or equipped slot) where the set recorded
+            --    this item. Only counts while it still holds a matching item.
+            local loc = locations and locations[invSlot]
             if loc and loc > 1 then
                 local isPlayer, isBank, isBags, slot, bag, bankBag = UnpackLocation(loc)
-                if isBank then
+                if isPlayer then
+                    if GetInventoryItemID("player", invSlot) == itemID then
+                        local link = GetInventoryItemLink("player", invSlot)
+                        table.insert(candidates, {
+                            locationType = "player",
+                            slot = invSlot,
+                            link = link,
+                            variantKey = GetItemVariantKey(link),
+                            confident = true,
+                        })
+                    end
+                elseif isBank then
                     local targetBag = bankBag
-                    if targetBag and slot then
-                        local actualID = Container.GetItemID(targetBag, slot)
-                        if actualID == itemID then
-                            usedBagSlots[targetBag .. ":" .. slot] = true
-                            table.insert(items, {
-                                invSlot = invSlot,
-                                itemID = itemID,
-                                locationType = "bank",
-                                bag = targetBag,
-                                slot = slot,
-                                link = Container.GetItemLink(targetBag, slot),
-                            })
-                            found = true
-                        end
+                    if targetBag and slot and Container.GetItemID(targetBag, slot) == itemID then
+                        local link = Container.GetItemLink(targetBag, slot)
+                        table.insert(candidates, {
+                            locationType = "bank",
+                            bag = targetBag,
+                            slot = slot,
+                            link = link,
+                            variantKey = GetItemVariantKey(link),
+                            confident = true,
+                        })
                     end
                 elseif isBags then
-                    if bag and slot then
-                        local actualID = Container.GetItemID(bag, slot)
-                        if actualID == itemID then
-                            usedBagSlots[bag .. ":" .. slot] = true
-                            table.insert(items, {
-                                invSlot = invSlot,
-                                itemID = itemID,
-                                locationType = "bag",
-                                bag = bag,
-                                slot = slot,
-                                link = Container.GetItemLink(bag, slot),
-                            })
-                            found = true
-                        end
+                    if bag and slot and Container.GetItemID(bag, slot) == itemID then
+                        local link = Container.GetItemLink(bag, slot)
+                        table.insert(candidates, {
+                            locationType = "bag",
+                            bag = bag,
+                            slot = slot,
+                            link = link,
+                            variantKey = GetItemVariantKey(link),
+                            confident = true,
+                        })
                     end
-                elseif isPlayer then
-                    table.insert(items, {
-                        invSlot = invSlot,
-                        itemID = itemID,
-                        locationType = "player",
-                        slot = invSlot,
-                        link = GetInventoryItemLink("player", invSlot),
-                    })
-                    found = true
                 end
             end
 
-            -- 2. Fallback: Check equipped slot directly
-            if not found then
-                if GetInventoryItemID("player", invSlot) == itemID then
-                    table.insert(items, {
-                        invSlot = invSlot,
-                        itemID = itemID,
-                        locationType = "player",
-                        slot = invSlot,
-                        link = GetInventoryItemLink("player", invSlot),
-                    })
-                    found = true
+            -- 2. Fallback: equipped slot directly.
+            local hasRecordedPlayer = false
+            for _, cand in ipairs(candidates) do
+                if cand.locationType == "player" then
+                    hasRecordedPlayer = true
+                    break
                 end
             end
+            if not hasRecordedPlayer and GetInventoryItemID("player", invSlot) == itemID then
+                local link = GetInventoryItemLink("player", invSlot)
+                table.insert(candidates, {
+                    locationType = "player",
+                    slot = invSlot,
+                    link = link,
+                    variantKey = GetItemVariantKey(link),
+                })
+            end
 
-            -- 3. Fallback: Scan bank containers first when open
-            if not found and IsBankOpen() then
+            -- 3. Fallback: collect bank copies (bank must be open).
+            if IsBankOpen() then
                 for _, b in ipairs(GetBankBags()) do
                     local nSlots = Container.GetNumSlots(b)
                     for s = 1, nSlots do
                         local key = b .. ":" .. s
                         if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
-                            usedBagSlots[key] = true
-                            table.insert(items, {
-                                invSlot = invSlot,
-                                itemID = itemID,
+                            local link = Container.GetItemLink(b, s)
+                            table.insert(candidates, {
                                 locationType = "bank",
                                 bag = b,
                                 slot = s,
-                                link = Container.GetItemLink(b, s),
+                                link = link,
+                                variantKey = GetItemVariantKey(link),
                             })
-                            found = true
-                            break
                         end
                     end
-                    if found then break end
                 end
             end
 
-            -- 4. Fallback: Scan player bags
-            if not found then
-                for _, b in ipairs(GetPlayerBags()) do
-                    local nSlots = Container.GetNumSlots(b)
-                    for s = 1, nSlots do
-                        local key = b .. ":" .. s
-                        if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
-                            usedBagSlots[key] = true
-                            table.insert(items, {
-                                invSlot = invSlot,
-                                itemID = itemID,
-                                locationType = "bag",
-                                bag = b,
-                                slot = s,
-                                link = Container.GetItemLink(b, s),
-                            })
-                            found = true
-                            break
-                        end
+            -- 4. Fallback: collect player bag copies.
+            for _, b in ipairs(GetPlayerBags()) do
+                local nSlots = Container.GetNumSlots(b)
+                for s = 1, nSlots do
+                    local key = b .. ":" .. s
+                    if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
+                        local link = Container.GetItemLink(b, s)
+                        table.insert(candidates, {
+                            locationType = "bag",
+                            bag = b,
+                            slot = s,
+                            link = link,
+                            variantKey = GetItemVariantKey(link),
+                        })
                     end
-                    if found then break end
                 end
             end
 
-            -- 5. Missing
-            if not found then
+            -- Pick the candidate that actually belongs to this set. Candidates
+            -- are gathered in priority order (recorded location, equipped,
+            -- bank, bags), so the first survivor wins.
+            local chosen = nil
+            local confident = false
+            if expectedVariant then
+                -- The remembered variant (learned from this set's own
+                -- transfers and equip swaps) is the strongest signal.
+                for _, cand in ipairs(candidates) do
+                    if cand.variantKey == expectedVariant then
+                        chosen = cand
+                        confident = true
+                        break
+                    end
+                end
+            end
+            if not chosen and #candidates > 0 then
+                if #candidates == 1 then
+                    chosen = candidates[1]
+                    -- The only visible copy of this item ID: unambiguous.
+                    confident = true
+                else
+                    -- Several copies of the same item ID exist (e.g. two wand
+                    -- variants). Prefer copies no other set is known to use.
+                    claims = claims or GetOtherSetClaimedVariants(setID)
+                    local preferred = {}
+                    for _, cand in ipairs(candidates) do
+                        if not (cand.variantKey and claims[cand.variantKey]) then
+                            table.insert(preferred, cand)
+                        end
+                    end
+                    if #preferred > 0 and #preferred < #candidates then
+                        chosen = preferred[1]
+                        confident = true
+                    else
+                        chosen = candidates[1]
+                    end
+                end
+            end
+
+            if chosen then
+                if chosen.locationType ~= "player" then
+                    usedBagSlots[chosen.bag .. ":" .. chosen.slot] = true
+                end
+                table.insert(items, {
+                    invSlot = invSlot,
+                    itemID = itemID,
+                    variantKey = chosen.variantKey,
+                    variantConfident = confident and chosen.variantKey ~= nil,
+                    locationType = chosen.locationType,
+                    bag = chosen.bag,
+                    slot = chosen.slot,
+                    link = chosen.link,
+                })
+            else
                 table.insert(items, {
                     invSlot = invSlot,
                     itemID = itemID,
@@ -466,22 +695,37 @@ local function ProcessNextTransfer()
     local action = table.remove(transferQueue, 1)
     if not action then return end
 
+    -- Verify the source still holds the expected item before moving it. This
+    -- guards against moving the wrong random-enchant variant when items have
+    -- shifted around between queueing and execution.
+    local sourceHoldsExpected = false
+    if action.actionType == "BAG_TO_BANK" or action.actionType == "BANK_TO_BAG" then
+        sourceHoldsExpected = SlotHoldsItem(action.fromBag, action.fromSlot, action.itemID, action.variantKey)
+    elseif action.actionType == "EQUIP_TO_BANK" then
+        sourceHoldsExpected = InventorySlotHoldsItem(action.invSlot, action.itemID, action.variantKey)
+    end
+
     ClearCursor()
 
-    if action.actionType == "BAG_TO_BANK" or action.actionType == "BANK_TO_BAG" then
-        local currentID = Container.GetItemID(action.fromBag, action.fromSlot)
-        if currentID then
+    if sourceHoldsExpected then
+        if action.actionType == "BAG_TO_BANK" or action.actionType == "BANK_TO_BAG" then
             Container.PickupItem(action.fromBag, action.fromSlot)
             if CursorHasItem() then
                 Container.PickupItem(action.toBag, action.toSlot)
                 ClearCursor()
+                if action.variantConfident then
+                    RecordSetVariant(action.setID, action.invSlot, action.variantKey)
+                end
             end
-        end
-    elseif action.actionType == "EQUIP_TO_BANK" then
-        PickupInventoryItem(action.invSlot)
-        if CursorHasItem() then
-            Container.PickupItem(action.toBag, action.toSlot)
-            ClearCursor()
+        elseif action.actionType == "EQUIP_TO_BANK" then
+            PickupInventoryItem(action.invSlot)
+            if CursorHasItem() then
+                Container.PickupItem(action.toBag, action.toSlot)
+                ClearCursor()
+                if action.variantConfident then
+                    RecordSetVariant(action.setID, action.invSlot, action.variantKey)
+                end
+            end
         end
     end
 end
@@ -520,69 +764,80 @@ end
 -- Bank Operations (Outfitter parity)
 -------------------------------------------------------------------------------
 
--- Returns item IDs used by a set, keyed by ID for quick membership checks.
-local function GetSetItemIDSet(setID)
-    local itemIDs = {}
-    if C_EquipmentSet and C_EquipmentSet.GetItemIDs then
-        local setItems = C_EquipmentSet.GetItemIDs(setID)
-        if setItems then
-            for _, itemID in pairs(setItems) do
-                if itemID and itemID > 1 then
-                    itemIDs[itemID] = true
-                end
-            end
+-- Matchable identities for a set's items. Random-enchant variants are
+-- distinguished by variant key when one is known; otherwise the bare item
+-- ID is used, meaning any variant of that item may satisfy the set.
+local function GetSetItemKeys(setID)
+    local keys = {}
+    for _, item in ipairs(GetSetItems(setID)) do
+        if item.variantKey then
+            keys[item.variantKey] = true
+        else
+            keys[tostring(item.itemID)] = true
         end
     end
-    return itemIDs
+    return keys
 end
 
--- Returns item IDs used by any equipment set other than setID.
-local function GetOtherSetItemIDs(setID)
-    local itemIDs = {}
-    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
-        return itemIDs
-    end
+-- True when an item (item ID + optional variant key) is referenced by a key
+-- map. Items with an unknown variant match the bare ID entries.
+local function KeyMapHasItem(keys, itemID, variantKey)
+    if variantKey and keys[variantKey] then return true end
+    return keys[tostring(itemID)] == true
+end
 
-    local setIDs = C_EquipmentSet.GetEquipmentSetIDs() or {}
-    for _, otherID in ipairs(setIDs) do
+-- Union of the matchable identities used by every set except setID.
+local function GetOtherSetKeys(setID)
+    local keys = {}
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs) then
+        return keys
+    end
+    for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
         if otherID ~= setID then
-            local otherItems = C_EquipmentSet.GetItemIDs(otherID)
-            if otherItems then
-                for _, itemID in pairs(otherItems) do
-                    if itemID and itemID > 1 then
-                        itemIDs[itemID] = true
-                    end
+            local otherKeys = GetSetItemKeys(otherID)
+            for key in pairs(otherKeys) do
+                keys[key] = true
+            end
+        end
+    end
+    return keys
+end
+
+-- Identities used by other sets but not by the given set. A set slot whose
+-- variant is unknown conservatively claims every variant of that item ID;
+-- a known variant only claims its exact variant, so two sets using
+-- different random-enchant variants of one item stay independent.
+local function GetOtherSetOnlyKeys(setID)
+    local keys = GetOtherSetKeys(setID)
+    for _, item in ipairs(GetSetItems(setID)) do
+        if item.variantKey then
+            keys[item.variantKey] = nil
+        else
+            local bareID = tostring(item.itemID)
+            keys[bareID] = nil
+            for key in pairs(keys) do
+                if string.match(key, "^(%d+)") == bareID then
+                    keys[key] = nil
                 end
             end
         end
     end
-    return itemIDs
+    return keys
 end
 
--- Returns IDs used by other sets but not by the set whose icon was clicked.
-local function GetOtherSetOnlyItemIDs(setID)
-    local itemIDs = GetOtherSetItemIDs(setID)
-    local currentSetItemIDs = GetSetItemIDSet(setID)
-    for itemID in pairs(currentSetItemIDs) do
-        itemIDs[itemID] = nil
+-- Union of the matchable identities used by every equipment set.
+local function GetAllSetKeys()
+    local keys = {}
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs) then
+        return keys
     end
-    return itemIDs
-end
-
--- Returns the union of item IDs used by every equipment set.
-local function GetAllSetItemIDs()
-    local itemIDs = {}
-    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
-        return itemIDs
-    end
-
     for _, setID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
-        local setItems = GetSetItemIDSet(setID)
-        for itemID in pairs(setItems) do
-            itemIDs[itemID] = true
+        local setKeys = GetSetItemKeys(setID)
+        for key in pairs(setKeys) do
+            keys[key] = true
         end
     end
-    return itemIDs
+    return keys
 end
 
 -- Deposit this set's items from equipped slots and player bags.
@@ -594,29 +849,36 @@ function EMB.DepositSet(setID, uniqueOnly)
 
     local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
     local items = GetSetItems(setID)
-    local otherSetItemIDs = uniqueOnly and GetOtherSetItemIDs(setID) or {}
+    local otherSetKeys = uniqueOnly and GetOtherSetKeys(setID) or {}
 
     local toDeposit = {}
     for _, item in ipairs(items) do
-        local isUnique = not otherSetItemIDs[item.itemID]
+        local isUnique = not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)
         if not uniqueOnly or isUnique then
             if item.locationType == "player"
-                and GetInventoryItemID("player", item.slot) == item.itemID then
+                and InventorySlotHoldsItem(item.slot, item.itemID, item.variantKey) then
                 table.insert(toDeposit, {
                     actionType = "EQUIP_TO_BANK",
+                    setID = setID,
                     invSlot = item.slot,
                     itemID = item.itemID,
+                    variantKey = item.variantKey,
+                    variantConfident = item.variantConfident,
                     itemLink = item.link,
                 })
             elseif item.locationType == "bag"
-                and Container.GetItemID(item.bag, item.slot) == item.itemID then
+                and SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
                 local info = Container.GetItemInfo(item.bag, item.slot)
                 if not (info and info.isLocked) then
                     table.insert(toDeposit, {
                         actionType = "BAG_TO_BANK",
+                        setID = setID,
+                        invSlot = item.invSlot,
                         fromBag = item.bag,
                         fromSlot = item.slot,
                         itemID = item.itemID,
+                        variantKey = item.variantKey,
+                        variantConfident = item.variantConfident,
                         itemLink = item.link,
                     })
                 end
@@ -663,20 +925,24 @@ function EMB.DepositUniqueBagItems(setID)
 
     local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
     local items = GetSetItems(setID)
-    local otherSetItemIDs = GetOtherSetItemIDs(setID)
+    local otherSetKeys = GetOtherSetKeys(setID)
     local toDeposit = {}
 
     for _, item in ipairs(items) do
         if item.locationType == "bag"
-            and not otherSetItemIDs[item.itemID]
-            and Container.GetItemID(item.bag, item.slot) == item.itemID then
+            and not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)
+            and SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
             local info = Container.GetItemInfo(item.bag, item.slot)
             if not (info and info.isLocked) then
                 table.insert(toDeposit, {
                     actionType = "BAG_TO_BANK",
+                    setID = setID,
+                    invSlot = item.invSlot,
                     fromBag = item.bag,
                     fromSlot = item.slot,
                     itemID = item.itemID,
+                    variantKey = item.variantKey,
+                    variantConfident = item.variantConfident,
                     itemLink = item.link,
                 })
             end
@@ -717,18 +983,24 @@ function EMB.WithdrawSet(setID, uniqueOnly)
 
     local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
     local items = GetSetItems(setID)
-    local otherSetItemIDs = uniqueOnly and GetOtherSetItemIDs(setID) or {}
+    local otherSetKeys = uniqueOnly and GetOtherSetKeys(setID) or {}
 
     local toWithdraw = {}
     for _, item in ipairs(items) do
-        if item.locationType == "bank" and (not uniqueOnly or not otherSetItemIDs[item.itemID]) then
-            table.insert(toWithdraw, {
-                actionType = "BANK_TO_BAG",
-                fromBag = item.bag,
-                fromSlot = item.slot,
-                itemID = item.itemID,
-                itemLink = item.link,
-            })
+        if item.locationType == "bank" and (not uniqueOnly or not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)) then
+            if SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
+                table.insert(toWithdraw, {
+                    actionType = "BANK_TO_BAG",
+                    setID = setID,
+                    invSlot = item.invSlot,
+                    fromBag = item.bag,
+                    fromSlot = item.slot,
+                    itemID = item.itemID,
+                    variantKey = item.variantKey,
+                    variantConfident = item.variantConfident,
+                    itemLink = item.link,
+                })
+            end
         end
     end
 
@@ -767,18 +1039,22 @@ function EMB.DepositAllSets()
     end
 
     local setName = "all equipment sets"
-    local setItemIDs = GetAllSetItemIDs()
+    local setKeys = GetAllSetKeys()
     local toDeposit = {}
 
     for invSlot = 1, 19 do
         local itemID = GetInventoryItemID("player", invSlot)
-        if itemID and setItemIDs[itemID] then
-            table.insert(toDeposit, {
-                actionType = "EQUIP_TO_BANK",
-                invSlot = invSlot,
-                itemID = itemID,
-                itemLink = GetInventoryItemLink("player", invSlot),
-            })
+        if itemID then
+            local link = GetInventoryItemLink("player", invSlot)
+            if KeyMapHasItem(setKeys, itemID, GetItemVariantKey(link)) then
+                table.insert(toDeposit, {
+                    actionType = "EQUIP_TO_BANK",
+                    invSlot = invSlot,
+                    itemID = itemID,
+                    variantKey = GetItemVariantKey(link),
+                    itemLink = link,
+                })
+            end
         end
     end
 
@@ -786,16 +1062,20 @@ function EMB.DepositAllSets()
         local numSlots = Container.GetNumSlots(bagID)
         for slot = 1, numSlots do
             local itemID = Container.GetItemID(bagID, slot)
-            if itemID and setItemIDs[itemID] then
-                local info = Container.GetItemInfo(bagID, slot)
-                if not (info and info.isLocked) then
-                    table.insert(toDeposit, {
-                        actionType = "BAG_TO_BANK",
-                        fromBag = bagID,
-                        fromSlot = slot,
-                        itemID = itemID,
-                        itemLink = Container.GetItemLink(bagID, slot),
-                    })
+            if itemID then
+                local link = Container.GetItemLink(bagID, slot)
+                if KeyMapHasItem(setKeys, itemID, GetItemVariantKey(link)) then
+                    local info = Container.GetItemInfo(bagID, slot)
+                    if not (info and info.isLocked) then
+                        table.insert(toDeposit, {
+                            actionType = "BAG_TO_BANK",
+                            fromBag = bagID,
+                            fromSlot = slot,
+                            itemID = itemID,
+                            variantKey = GetItemVariantKey(link),
+                            itemLink = link,
+                        })
+                    end
                 end
             end
         end
@@ -834,23 +1114,27 @@ function EMB.WithdrawAllSets()
     end
 
     local setName = "all equipment sets"
-    local setItemIDs = GetAllSetItemIDs()
+    local setKeys = GetAllSetKeys()
     local toWithdraw = {}
 
     for _, bagID in ipairs(GetBankBags()) do
         local numSlots = Container.GetNumSlots(bagID)
         for slot = 1, numSlots do
             local itemID = Container.GetItemID(bagID, slot)
-            if itemID and setItemIDs[itemID] then
-                local info = Container.GetItemInfo(bagID, slot)
-                if not (info and info.isLocked) then
-                    table.insert(toWithdraw, {
-                        actionType = "BANK_TO_BAG",
-                        fromBag = bagID,
-                        fromSlot = slot,
-                        itemID = itemID,
-                        itemLink = Container.GetItemLink(bagID, slot),
-                    })
+            if itemID then
+                local link = Container.GetItemLink(bagID, slot)
+                if KeyMapHasItem(setKeys, itemID, GetItemVariantKey(link)) then
+                    local info = Container.GetItemInfo(bagID, slot)
+                    if not (info and info.isLocked) then
+                        table.insert(toWithdraw, {
+                            actionType = "BANK_TO_BAG",
+                            fromBag = bagID,
+                            fromSlot = slot,
+                            itemID = itemID,
+                            variantKey = GetItemVariantKey(link),
+                            itemLink = link,
+                        })
+                    end
                 end
             end
         end
@@ -881,22 +1165,28 @@ function EMB.WithdrawAllSets()
     StartTransfers(actions, string.format(EMB.Strings.Withdrawing, #actions, "items", setName))
 end
 
-local function GetSetItemTransfers(bagIDs, itemIDs, actionType)
+-- Collect container transfers for every item matching the given key map
+-- (variant-aware membership via KeyMapHasItem).
+local function GetSetItemTransfers(bagIDs, keys, actionType)
     local transfers = {}
     for _, bagID in ipairs(bagIDs) do
         local numSlots = Container.GetNumSlots(bagID)
         for slot = 1, numSlots do
             local itemID = Container.GetItemID(bagID, slot)
-            if itemID and itemIDs[itemID] then
-                local info = Container.GetItemInfo(bagID, slot)
-                if not (info and info.isLocked) then
-                    table.insert(transfers, {
-                        actionType = actionType,
-                        fromBag = bagID,
-                        fromSlot = slot,
-                        itemID = itemID,
-                        itemLink = Container.GetItemLink(bagID, slot),
-                    })
+            if itemID then
+                local link = Container.GetItemLink(bagID, slot)
+                if KeyMapHasItem(keys, itemID, GetItemVariantKey(link)) then
+                    local info = Container.GetItemInfo(bagID, slot)
+                    if not (info and info.isLocked) then
+                        table.insert(transfers, {
+                            actionType = actionType,
+                            fromBag = bagID,
+                            fromSlot = slot,
+                            itemID = itemID,
+                            variantKey = GetItemVariantKey(link),
+                            itemLink = link,
+                        })
+                    end
                 end
             end
         end
@@ -910,8 +1200,8 @@ function EMB.WithdrawOtherSets(setID)
         return
     end
 
-    local otherSetItemIDs = GetOtherSetOnlyItemIDs(setID)
-    local toWithdraw = GetSetItemTransfers(GetBankBags(), otherSetItemIDs, "BANK_TO_BAG")
+    local otherSetKeys = GetOtherSetOnlyKeys(setID)
+    local toWithdraw = GetSetItemTransfers(GetBankBags(), otherSetKeys, "BANK_TO_BAG")
     if #toWithdraw == 0 then
         PrintMessage(EMB.Strings.NoOtherSetItems)
         return
@@ -942,8 +1232,8 @@ function EMB.DepositOtherSets(setID)
         return
     end
 
-    local otherSetItemIDs = GetOtherSetOnlyItemIDs(setID)
-    local toDeposit = GetSetItemTransfers(GetPlayerBags(), otherSetItemIDs, "BAG_TO_BANK")
+    local otherSetKeys = GetOtherSetOnlyKeys(setID)
+    local toDeposit = GetSetItemTransfers(GetPlayerBags(), otherSetKeys, "BAG_TO_BANK")
     if #toDeposit == 0 then
         PrintMessage(EMB.Strings.NoOtherSetItems)
         return
@@ -976,12 +1266,12 @@ function EMB.TransferOtherSetItems(setID)
         return
     end
 
-    local otherSetItemIDs = GetOtherSetOnlyItemIDs(setID)
+    local otherSetKeys = GetOtherSetOnlyKeys(setID)
     for _, bagID in ipairs(GetBankBags()) do
         local numSlots = Container.GetNumSlots(bagID)
         for slot = 1, numSlots do
             local itemID = Container.GetItemID(bagID, slot)
-            if itemID and otherSetItemIDs[itemID] then
+            if itemID and KeyMapHasItem(otherSetKeys, itemID, GetItemVariantKey(Container.GetItemLink(bagID, slot))) then
                 EMB.WithdrawOtherSets(setID)
                 return
             end
@@ -1008,6 +1298,7 @@ local function OpenContextMenu(anchorButton, setID)
             rootDescription:CreateTitle(setName)
 
             rootDescription:CreateButton(EMB.Strings.EquipSet, function()
+                NoteSetEquipIntent(setID)
                 if C_EquipmentSet and C_EquipmentSet.UseEquipmentSet then
                     C_EquipmentSet.UseEquipmentSet(setID)
                 end
@@ -1059,6 +1350,7 @@ local function OpenContextMenu(anchorButton, setID)
             text = EMB.Strings.EquipSet,
             notCheckable = true,
             func = function()
+                NoteSetEquipIntent(setID)
                 if C_EquipmentSet and C_EquipmentSet.UseEquipmentSet then
                     C_EquipmentSet.UseEquipmentSet(setID)
                 end
@@ -1546,8 +1838,13 @@ local function RegisterActionBarButton(button)
     if not button._embActionBarBankClickHooked then
         button._embActionBarBankClickHooked = true
         button:HookScript("OnClick", function(self, mouseButton, down)
-            if mouseButton ~= "RightButton" or down or not IsBankOpen() then return end
             local setID = GetEquipmentSetIDFromActionButton(self)
+            -- A left click equips the set: remember it so the following
+            -- EQUIPMENT_SWAP_FINISHED snapshot records the set's variants.
+            if setID and mouseButton == "LeftButton" then
+                NoteSetEquipIntent(setID)
+            end
+            if mouseButton ~= "RightButton" or down or not IsBankOpen() then return end
             if setID then
                 local ctrlShift = IsControlKeyDown and IsControlKeyDown()
                     and IsShiftKeyDown and IsShiftKeyDown()
@@ -1643,6 +1940,18 @@ local function RegisterButtonForRightClick(button)
     if not button._embRegistered then
         button._embRegistered = true
         button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    end
+
+    if button.HookScript and not button._embManagerClickHooked then
+        button._embManagerClickHooked = true
+        -- A left click on a manager button equips the set; remember it so the
+        -- following EQUIPMENT_SWAP_FINISHED snapshot records its variants.
+        button:HookScript("OnClick", function(self)
+            local setID = self.setID
+            if setID then
+                NoteSetEquipIntent(setID)
+            end
+        end)
     end
 
     if button.HookScript and not button._embManagerTooltipHooked then
@@ -1749,6 +2058,9 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
         HookBankFrameVisibility()
         HookActionBarButtons()
     elseif event == "ADDON_LOADED" then
+        if type(EquipmentManagerBankDB) ~= "table" then
+            EquipmentManagerBankDB = {}
+        end
         if arg1 == "Blizzard_UIPanels_Game" or arg1 == "Blizzard_EquipmentManager" then
             HookEquipmentManagerPane()
         end
@@ -1765,6 +2077,16 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
         HookBankFrameVisibility()
         HookActionBarButtons()
     elseif event == "PLAYER_EQUIPMENT_CHANGED" or event == "EQUIPMENT_SWAP_FINISHED" or event == "EQUIPMENT_SETS_CHANGED" then
+        if event == "EQUIPMENT_SWAP_FINISHED" then
+            -- Snapshot the equipped variants for the set this addon just
+            -- equipped, so future deposits/withdrawals pick exact variants.
+            if arg1 ~= false and lastEquipSetID and (GetTime() - lastEquipSetAt) < 15 then
+                pcall(SnapshotEquippedVariants, lastEquipSetID)
+            end
+            lastEquipSetID = nil
+        elseif event == "EQUIPMENT_SETS_CHANGED" then
+            pcall(PruneVariantMemory)
+        end
         HookActionBarButtons()
     elseif event == "PLAYER_REGEN_DISABLED" then
         CancelTransfers(EMB.Strings.TransferInterruptedCombat)
