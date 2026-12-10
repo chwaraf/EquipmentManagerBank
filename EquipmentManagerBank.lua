@@ -145,10 +145,12 @@ EMB.UnpackLocation = UnpackLocation
 -- up. The equipment set API only exposes base IDs, so variant identity is
 -- derived from item links (ID + display name) and remembered per set.
 
--- Base item ID from an item link, or nil.
+-- Base item ID from an item link, or nil. Returns a number so it can be
+-- compared directly with the numeric IDs the set APIs return.
 local function GetItemIDFromLink(link)
     if type(link) ~= "string" then return nil end
-    return string.match(link, "|Hitem:(%d+)")
+    local id = string.match(link, "|Hitem:(%d+)")
+    return id and tonumber(id) or nil
 end
 
 -- Variant identity for an item link: base item ID plus the display name
@@ -456,6 +458,39 @@ EMB.GetEmptyPlayerBagSlots = GetEmptyPlayerBagSlots
 -- Equipment Set Discovery
 -------------------------------------------------------------------------------
 
+-- Equipped-slot claims: for every other set that is currently equipped
+-- (isEquipped) and wants the same item ID in one of our set's slots, the
+-- equipped copy belongs to that set. Map: invSlot -> variantKey.
+local function GetOtherSetEquippedClaims(setID)
+    local claims = {}
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
+        return claims
+    end
+    local ok, myIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
+    if not ok or not myIDs then return claims end
+    for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
+        if otherID ~= setID then
+            local okInfo, _, _, _, otherEquipped = pcall(C_EquipmentSet.GetEquipmentSetInfo, otherID)
+            if okInfo and otherEquipped then
+                local okOther, otherIDs = pcall(C_EquipmentSet.GetItemIDs, otherID)
+                if okOther and otherIDs then
+                    for invSlot = 1, 19 do
+                        local itemID = myIDs[invSlot]
+                        if itemID and itemID > 1 and otherIDs[invSlot] == itemID
+                            and GetInventoryItemID("player", invSlot) == itemID then
+                            local variantKey = GetItemVariantKey(GetInventoryItemLink("player", invSlot))
+                            if variantKey then
+                                claims[invSlot] = variantKey
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return claims
+end
+
 local function GetSetItems(setID)
     local items = {}
     if not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then
@@ -472,6 +507,14 @@ local function GetSetItems(setID)
 
     local usedBagSlots = {} -- prevent double-matching identical items to same physical slot
     local claims = nil -- lazy: variants claimed by other sets
+    local equippedClaims = nil -- lazy: equipped copies owned by other equipped sets
+    local myIsEquipped = false
+    if C_EquipmentSet.GetEquipmentSetInfo then
+        local okInfo, _, _, _, isEq = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
+        if okInfo then
+            myIsEquipped = isEq and true or false
+        end
+    end
 
     for invSlot = 1, 19 do
         local itemID = itemIDs[invSlot]
@@ -492,7 +535,10 @@ local function GetSetItems(setID)
                             slot = invSlot,
                             link = link,
                             variantKey = GetItemVariantKey(link),
-                            confident = true,
+                            -- Only certain while this set is actually worn;
+                            -- saved "equipped" pointers go stale when another
+                            -- outfit (with a different wand variant) is worn.
+                            confident = myIsEquipped,
                         })
                     end
                 elseif isBank then
@@ -538,6 +584,7 @@ local function GetSetItems(setID)
                     slot = invSlot,
                     link = link,
                     variantKey = GetItemVariantKey(link),
+                    confident = myIsEquipped,
                 })
             end
 
@@ -595,26 +642,56 @@ local function GetSetItems(setID)
                     end
                 end
             end
+            if not chosen and myIsEquipped then
+                -- This set is currently worn: the equipped copy is its own.
+                for _, cand in ipairs(candidates) do
+                    if cand.locationType == "player" then
+                        chosen = cand
+                        confident = true
+                        break
+                    end
+                end
+            end
             if not chosen and #candidates > 0 then
-                if #candidates == 1 then
-                    chosen = candidates[1]
-                    -- The only visible copy of this item ID: unambiguous.
+                -- Drop equipped copies that another currently-equipped set
+                -- owns (it wants the same item ID in this slot and is worn).
+                local pool = candidates
+                local filtered = {}
+                local droppedEquipped = false
+                for _, cand in ipairs(candidates) do
+                    if cand.locationType == "player" then
+                        equippedClaims = equippedClaims or GetOtherSetEquippedClaims(setID)
+                        if equippedClaims[invSlot] and equippedClaims[invSlot] == cand.variantKey then
+                            droppedEquipped = true
+                        else
+                            table.insert(filtered, cand)
+                        end
+                    else
+                        table.insert(filtered, cand)
+                    end
+                end
+                if droppedEquipped and #filtered > 0 then
+                    pool = filtered
+                end
+                if #pool == 1 then
+                    chosen = pool[1]
+                    -- Only one possible copy left: unambiguous.
                     confident = true
                 else
                     -- Several copies of the same item ID exist (e.g. two wand
                     -- variants). Prefer copies no other set is known to use.
                     claims = claims or GetOtherSetClaimedVariants(setID)
                     local preferred = {}
-                    for _, cand in ipairs(candidates) do
+                    for _, cand in ipairs(pool) do
                         if not (cand.variantKey and claims[cand.variantKey]) then
                             table.insert(preferred, cand)
                         end
                     end
-                    if #preferred > 0 and #preferred < #candidates then
+                    if #preferred > 0 and #preferred < #pool then
                         chosen = preferred[1]
                         confident = true
                     else
-                        chosen = candidates[1]
+                        chosen = pool[1]
                     end
                 end
             end
