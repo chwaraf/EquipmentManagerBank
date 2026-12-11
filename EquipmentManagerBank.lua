@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.1"
+EMB.Version = "1.1.2"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -25,8 +25,6 @@ EMB.Strings = {
     TooltipActionBarRightClick = "At the bank, right-click: Withdraw this set if banked; otherwise deposit unique items from bags.",
     TooltipActionBarModifiedRightClick = "At the bank, Ctrl+Shift+right-click: Transfer other-set items (withdraw if banked; otherwise deposit from bags).",
     WithdrawAll = "Withdraw All",
-    DepositFullError = "Can't deposit %s because all bank bags are full",
-    WithdrawFullError = "Can't withdraw %s because all bags are full",
     MustBeAtBank = "You must have your bank open to use bank options",
     NoItemsToDeposit = "No items in set '%s' to deposit.",
     NoUniqueItems = "No unique items in set '%s' to deposit.",
@@ -534,36 +532,6 @@ EMB.GetEmptyPlayerBagSlots = GetEmptyPlayerBagSlots
 -- Equipped-slot claims: for every other set that is currently equipped
 -- (isEquipped) and wants the same item ID in one of our set's slots, the
 -- equipped copy belongs to that set. Map: invSlot -> variantKey.
-local function GetOtherSetEquippedClaims(setID)
-    local claims = {}
-    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
-        return claims
-    end
-    local ok, myIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
-    if not ok or not myIDs then return claims end
-    for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
-        if otherID ~= setID then
-            local okInfo, _, _, _, otherEquipped = pcall(C_EquipmentSet.GetEquipmentSetInfo, otherID)
-            if okInfo and otherEquipped then
-                local okOther, otherIDs = pcall(C_EquipmentSet.GetItemIDs, otherID)
-                if okOther and otherIDs then
-                    for invSlot = 1, 19 do
-                        local itemID = myIDs[invSlot]
-                        if itemID and itemID > 1 and otherIDs[invSlot] == itemID
-                            and GetInventoryItemID("player", invSlot) == itemID then
-                            local variantKey = GetItemVariantKey(GetInventoryItemLink("player", invSlot))
-                            if variantKey then
-                                claims[invSlot] = variantKey
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return claims
-end
-
 local function GetSetItems(setID)
     local items = {}
     if not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then
@@ -580,7 +548,6 @@ local function GetSetItems(setID)
 
     local usedBagSlots = {} -- prevent double-matching identical items to same physical slot
     local claims = nil -- lazy: variants claimed by other sets
-    local equippedClaims = nil -- lazy: equipped copies owned by other equipped sets
     local myIsEquipped = false
     if C_EquipmentSet.GetEquipmentSetInfo then
         local okInfo, _, _, _, isEq = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
@@ -594,6 +561,7 @@ local function GetSetItems(setID)
         if itemID and itemID > 1 then
             local expectedVariant = GetSetVariant(setID, invSlot)
             local candidates = {}
+            local hasEquippedCandidate = false
 
             -- 1. The bag/bank slot (or equipped slot) where the set recorded
             --    this item. Only counts while it still holds a matching item.
@@ -603,6 +571,7 @@ local function GetSetItems(setID)
                 if isPlayer then
                     if GetInventoryItemID("player", invSlot) == itemID then
                         local link = GetInventoryItemLink("player", invSlot)
+                        hasEquippedCandidate = true
                         table.insert(candidates, {
                             locationType = "player",
                             slot = invSlot,
@@ -643,14 +612,7 @@ local function GetSetItems(setID)
             end
 
             -- 2. Fallback: equipped slot directly.
-            local hasRecordedPlayer = false
-            for _, cand in ipairs(candidates) do
-                if cand.locationType == "player" then
-                    hasRecordedPlayer = true
-                    break
-                end
-            end
-            if not hasRecordedPlayer and GetInventoryItemID("player", invSlot) == itemID then
+            if not hasEquippedCandidate and GetInventoryItemID("player", invSlot) == itemID then
                 local link = GetInventoryItemLink("player", invSlot)
                 table.insert(candidates, {
                     locationType = "player",
@@ -726,19 +688,14 @@ local function GetSetItems(setID)
                 end
             end
             if not chosen and #candidates > 0 then
-                -- Separate container copies from the equipped copy. A set that
+                -- Separate the equipped copy from container copies. A set that
                 -- is not worn must not claim the wand the player is wearing:
                 -- that copy almost always belongs to whichever outfit IS worn.
                 local containerPool = {}
                 local equippedPool = {}
                 for _, cand in ipairs(candidates) do
                     if cand.locationType == "player" then
-                        equippedClaims = equippedClaims or GetOtherSetEquippedClaims(setID)
-                        if equippedClaims[invSlot] and equippedClaims[invSlot] == cand.variantKey then
-                            -- Owned by another currently-worn set; skip it.
-                        else
-                            table.insert(equippedPool, cand)
-                        end
+                        table.insert(equippedPool, cand)
                     else
                         table.insert(containerPool, cand)
                     end
@@ -759,20 +716,19 @@ local function GetSetItems(setID)
 
                 if not chosen then
                     local pool = {}
+                    local function addAll(list)
+                        for _, cand in ipairs(list) do
+                            table.insert(pool, cand)
+                        end
+                    end
                     if myIsEquipped then
                         -- Worn set: its own equipped copies come first.
-                        for _, cand in ipairs(equippedPool) do
-                            table.insert(pool, cand)
-                        end
+                        addAll(equippedPool)
                     end
-                    for _, cand in ipairs(containerPool) do
-                        table.insert(pool, cand)
-                    end
+                    addAll(containerPool)
                     if not myIsEquipped then
                         -- Not worn: equipped copy only as a last resort.
-                        for _, cand in ipairs(equippedPool) do
-                            table.insert(pool, cand)
-                        end
+                        addAll(equippedPool)
                     end
 
                     if #pool == 1 then
@@ -894,24 +850,22 @@ local function ProcessNextTransfer()
     ClearCursor()
 
     if sourceHoldsExpected then
+        local moved = false
         if action.actionType == "BAG_TO_BANK" or action.actionType == "BANK_TO_BAG" then
             Container.PickupItem(action.fromBag, action.fromSlot)
-            if CursorHasItem() then
+            moved = CursorHasItem()
+            if moved then
                 Container.PickupItem(action.toBag, action.toSlot)
-                ClearCursor()
-                if action.variantConfident then
-                    RecordSetVariant(action.setID, action.invSlot, action.variantKey)
-                end
             end
         elseif action.actionType == "EQUIP_TO_BANK" then
             PickupInventoryItem(action.invSlot)
-            if CursorHasItem() then
+            moved = CursorHasItem()
+            if moved then
                 Container.PickupItem(action.toBag, action.toSlot)
-                ClearCursor()
-                if action.variantConfident then
-                    RecordSetVariant(action.setID, action.invSlot, action.variantKey)
-                end
             end
+        end
+        if moved and action.variantConfident then
+            RecordSetVariant(action.setID, action.invSlot, action.variantKey)
         end
     end
 end
@@ -1026,6 +980,27 @@ local function GetAllSetKeys()
     return keys
 end
 
+-- Assigns destination slots from the given free-slot list, trimming the list
+-- (with a warning) when there is not enough room. Returns the transfer
+-- actions, or nil when nothing fits.
+local function AssignTargetSlots(toMove, emptySlots, destination, direction)
+    if #emptySlots < #toMove then
+        PrintMessage(string.format("Can't %s all items: only %d %s slots free, %d needed.",
+            direction, #emptySlots, destination, #toMove))
+        while #toMove > #emptySlots do
+            table.remove(toMove)
+        end
+    end
+    if #toMove == 0 then return nil end
+    local actions = {}
+    for i, item in ipairs(toMove) do
+        item.toBag = emptySlots[i].bag
+        item.toSlot = emptySlots[i].slot
+        actions[i] = item
+    end
+    return actions
+end
+
 -- Deposit this set's items from equipped slots and player bags.
 function EMB.DepositSet(setID, uniqueOnly)
     if not IsBankOpen() then
@@ -1081,22 +1056,8 @@ function EMB.DepositSet(setID, uniqueOnly)
         return
     end
 
-    local emptyBankSlots = GetEmptyBankSlots()
-    if #emptyBankSlots < #toDeposit then
-        PrintMessage(string.format("Can't deposit all items: only %d bank slots free, %d needed.", #emptyBankSlots, #toDeposit))
-        while #toDeposit > #emptyBankSlots do
-            table.remove(toDeposit)
-        end
-        if #toDeposit == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toDeposit) do
-        local targetSlot = emptyBankSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toDeposit, GetEmptyBankSlots(), "bank", "deposit")
+    if not actions then return end
 
     local desc = uniqueOnly and "unique items" or "items"
     StartTransfers(actions, string.format(EMB.Strings.Depositing, #actions, desc, setName))
@@ -1144,22 +1105,8 @@ function EMB.DepositUniqueBagItems(setID)
         return
     end
 
-    local emptyBankSlots = GetEmptyBankSlots()
-    if #emptyBankSlots < #toDeposit then
-        PrintMessage(string.format("Can't deposit all items: only %d bank slots free, %d needed.", #emptyBankSlots, #toDeposit))
-        while #toDeposit > #emptyBankSlots do
-            table.remove(toDeposit)
-        end
-        if #toDeposit == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toDeposit) do
-        local targetSlot = emptyBankSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toDeposit, GetEmptyBankSlots(), "bank", "deposit")
+    if not actions then return end
 
     StartTransfers(actions, string.format(EMB.Strings.Depositing, #actions, "unique items", setName))
 end
@@ -1200,22 +1147,8 @@ function EMB.WithdrawSet(setID, uniqueOnly)
         return
     end
 
-    local emptyPlayerSlots = GetEmptyPlayerBagSlots()
-    if #emptyPlayerSlots < #toWithdraw then
-        PrintMessage(string.format("Can't withdraw all items: only %d bag slots free, %d needed.", #emptyPlayerSlots, #toWithdraw))
-        while #toWithdraw > #emptyPlayerSlots do
-            table.remove(toWithdraw)
-        end
-        if #toWithdraw == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toWithdraw) do
-        local targetSlot = emptyPlayerSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toWithdraw, GetEmptyPlayerBagSlots(), "bag", "withdraw")
+    if not actions then return end
 
     local desc = uniqueOnly and "unique items" or "items"
     StartTransfers(actions, string.format(EMB.Strings.Withdrawing, #actions, desc, setName))
@@ -1276,22 +1209,8 @@ function EMB.DepositAllSets()
         return
     end
 
-    local emptyBankSlots = GetEmptyBankSlots()
-    if #emptyBankSlots < #toDeposit then
-        PrintMessage(string.format("Can't deposit all items: only %d bank slots free, %d needed.", #emptyBankSlots, #toDeposit))
-        while #toDeposit > #emptyBankSlots do
-            table.remove(toDeposit)
-        end
-        if #toDeposit == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toDeposit) do
-        local targetSlot = emptyBankSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toDeposit, GetEmptyBankSlots(), "bank", "deposit")
+    if not actions then return end
 
     StartTransfers(actions, string.format(EMB.Strings.Depositing, #actions, "items", setName))
 end
@@ -1335,22 +1254,8 @@ function EMB.WithdrawAllSets()
         return
     end
 
-    local emptyPlayerSlots = GetEmptyPlayerBagSlots()
-    if #emptyPlayerSlots < #toWithdraw then
-        PrintMessage(string.format("Can't withdraw all items: only %d bag slots free, %d needed.", #emptyPlayerSlots, #toWithdraw))
-        while #toWithdraw > #emptyPlayerSlots do
-            table.remove(toWithdraw)
-        end
-        if #toWithdraw == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toWithdraw) do
-        local targetSlot = emptyPlayerSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toWithdraw, GetEmptyPlayerBagSlots(), "bag", "withdraw")
+    if not actions then return end
 
     StartTransfers(actions, string.format(EMB.Strings.Withdrawing, #actions, "items", setName))
 end
@@ -1397,22 +1302,8 @@ function EMB.WithdrawOtherSets(setID)
         return
     end
 
-    local emptyPlayerSlots = GetEmptyPlayerBagSlots()
-    if #emptyPlayerSlots < #toWithdraw then
-        PrintMessage(string.format("Can't withdraw all items: only %d bag slots free, %d needed.", #emptyPlayerSlots, #toWithdraw))
-        while #toWithdraw > #emptyPlayerSlots do
-            table.remove(toWithdraw)
-        end
-        if #toWithdraw == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toWithdraw) do
-        local targetSlot = emptyPlayerSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toWithdraw, GetEmptyPlayerBagSlots(), "bag", "withdraw")
+    if not actions then return end
     StartTransfers(actions, string.format(EMB.Strings.WithdrawingOtherSets, #actions))
 end
 
@@ -1429,22 +1320,8 @@ function EMB.DepositOtherSets(setID)
         return
     end
 
-    local emptyBankSlots = GetEmptyBankSlots()
-    if #emptyBankSlots < #toDeposit then
-        PrintMessage(string.format("Can't deposit all items: only %d bank slots free, %d needed.", #emptyBankSlots, #toDeposit))
-        while #toDeposit > #emptyBankSlots do
-            table.remove(toDeposit)
-        end
-        if #toDeposit == 0 then return end
-    end
-
-    local actions = {}
-    for i, item in ipairs(toDeposit) do
-        local targetSlot = emptyBankSlots[i]
-        item.toBag = targetSlot.bag
-        item.toSlot = targetSlot.slot
-        table.insert(actions, item)
-    end
+    local actions = AssignTargetSlots(toDeposit, GetEmptyBankSlots(), "bank", "deposit")
+    if not actions then return end
     StartTransfers(actions, string.format(EMB.Strings.DepositingOtherSets, #actions))
 end
 
