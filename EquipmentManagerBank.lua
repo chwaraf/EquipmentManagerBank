@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.0"
+EMB.Version = "1.1.1"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -157,13 +157,40 @@ end
 -- (which includes the random-enchant suffix). Names are read straight from
 -- the link, so no item-info cache lookups are needed. Returns nil when the
 -- link is missing or unreadable; callers then fall back to the item ID.
+-- Variant identity: prefer the random-property/suffix field from the item
+-- string. Suffix is field 7 of the full itemstring, i.e. field 6 after the
+-- item ID (modern/classic format: enchant, gem1..gem4, suffix, unique, ...);
+-- vanilla-era links (enchant, suffix, unique) use field 2. Unlike the
+-- display name it survives clients with broken or empty link names and is
+-- stable across languages. Falls back to the name, then to ID-only.
 local function GetItemVariantKey(link)
     if type(link) ~= "string" or link == "" then return nil end
-    local itemID = string.match(link, "|Hitem:(%d+)")
+    local itemID, args = string.match(link, "|Hitem:(%d+):([^|]*)")
     if not itemID then return nil end
+    local suffix = nil
+    if args and args ~= "" then
+        -- Split preserving empty fields (empty gem slots are positional).
+        local fields = {}
+        local pos = 1
+        while pos <= #args + 1 do
+            local sep = string.find(args, ":", pos, true) or (#args + 1)
+            fields[#fields + 1] = string.sub(args, pos, sep - 1)
+            pos = sep + 1
+        end
+        if #fields >= 6 then
+            suffix = tonumber(fields[6]) or fields[6]
+        elseif #fields >= 2 then
+            suffix = tonumber(fields[2]) or fields[2]
+        end
+    end
     local name = string.match(link, "|h%[(.+)%]|h")
-    if not name or name == "" then return nil end
-    return itemID .. "|" .. name
+    if suffix ~= nil then
+        return itemID .. "|s" .. tostring(suffix) .. (name and ("|" .. name) or "")
+    end
+    if name and name ~= "" then
+        return itemID .. "|" .. name
+    end
+    return nil
 end
 
 -- Does a bag/bank slot hold the expected item? The variant is verified when
@@ -1084,12 +1111,16 @@ function EMB.DepositUniqueBagItems(setID)
 
     local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
     local items = GetSetItems(setID)
-    local otherSetKeys = GetOtherSetKeys(setID)
     local toDeposit = {}
 
     for _, item in ipairs(items) do
+        -- Deposit every bag copy the resolution attributed to this set.
+        -- Ownership (which variant/copy belongs here vs. another set) is
+        -- already decided exclusively inside GetSetItems, so no further
+        -- "is it shared?" filtering happens here: items the set wears or
+        -- that belong to another worn set resolve to "missing"/other copies
+        -- and never enter this queue.
         if item.locationType == "bag"
-            and not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)
             and SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
             local info = Container.GetItemInfo(item.bag, item.slot)
             if not (info and info.isLocked) then
@@ -2252,6 +2283,38 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
     end
 end)
 
+-- Prints how the addon currently resolves every item of a set, including
+-- variant keys and confidence. Diagnostic aid for suffix-item issues
+-- (/eqbank debug <SetName>).
+local function DebugPrintSetResolution(setID)
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetInfo) then return end
+    local okInfo, name, _, _, isEquipped, numItems, numEquipped = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
+    if okInfo then
+        PrintMessage(string.format("Set '%s' (id %s) isEquipped=%s pieces=%s/%s",
+            tostring(name), tostring(setID), tostring(isEquipped), tostring(numEquipped), tostring(numItems)))
+    end
+    PrintMessage("bank open: " .. tostring(IsBankOpen()))
+    local items = GetSetItems(setID)
+    if #items == 0 then
+        PrintMessage("no items resolved")
+    end
+    for _, item in ipairs(items) do
+        local where
+        if item.locationType == "bag" then
+            where = string.format("bag %s slot %s", tostring(item.bag), tostring(item.slot))
+        elseif item.locationType == "bank" then
+            where = string.format("bank bag %s slot %s", tostring(item.bag), tostring(item.slot))
+        elseif item.locationType == "player" then
+            where = "equipped"
+        else
+            where = tostring(item.locationType)
+        end
+        PrintMessage(string.format("slot %s: id %s @ %s | variant=%s | confident=%s | %s",
+            tostring(item.invSlot), tostring(item.itemID), where,
+            tostring(item.variantKey), tostring(item.variantConfident), tostring(item.link)))
+    end
+end
+
 -- Slash Command Handler
 SLASH_EQUIPMENTMANAGERBANK1 = "/eqbank"
 SLASH_EQUIPMENTMANAGERBANK2 = "/embank"
@@ -2260,7 +2323,14 @@ SlashCmdList["EQUIPMENTMANAGERBANK"] = function(msg)
     cmd = string.lower(strtrim(cmd or ""))
     arg = strtrim(arg or "")
 
-    if cmd == "deposit" and arg ~= "" then
+    if cmd == "debug" and arg ~= "" then
+        local setID = C_EquipmentSet.GetEquipmentSetID(arg)
+        if setID then
+            DebugPrintSetResolution(setID)
+        else
+            PrintMessage("Equipment set '" .. arg .. "' not found.")
+        end
+    elseif cmd == "deposit" and arg ~= "" then
         local setID = C_EquipmentSet.GetEquipmentSetID(arg)
         if setID then
             EMB.DepositSet(setID, false)
@@ -2278,6 +2348,7 @@ SlashCmdList["EQUIPMENTMANAGERBANK"] = function(msg)
         PrintMessage("Commands:")
         PrintMessage("  /eqbank - Toggle Character Frame Equipment Manager")
         PrintMessage("  /eqbank deposit <SetName> - Deposit items for a set into the bank")
+        PrintMessage("  /eqbank debug <SetName> - Show how the addon resolves the set's items")
         PrintMessage("  /eqbank withdraw <SetName> - Withdraw set items from the bank")
         PrintMessage("  Right-click an equipment set for equip and bank options.")
         PrintMessage("  At the bank, right-click a set icon to withdraw it or deposit unique bag items.")

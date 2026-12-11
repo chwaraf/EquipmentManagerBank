@@ -8,7 +8,7 @@
 ## Title: Equipment Manager Bank Options
 ## Notes: Adds Outfitter-style bank options (Deposit/Withdraw) to the default Equipment Manager on right-click.
 ## Author: chwaraf
-## Version: 1.1.0
+## Version: 1.1.1
 ## Category: Bags & Inventory
 ## DefaultState: enabled
 ## SavedVariables: EquipmentManagerBankDB
