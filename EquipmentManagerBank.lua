@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.0.0"
+EMB.Version = "1.1.0"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -258,10 +258,56 @@ end
 -- equip for, so the EQUIPMENT_SWAP_FINISHED snapshot lands on that set.
 local lastEquipSetID = nil
 local lastEquipSetAt = 0
+local equipIntentAt = {} -- [setID] = time of last equip intent
 
 local function NoteSetEquipIntent(setID)
     lastEquipSetID = setID
     lastEquipSetAt = (GetTime and GetTime()) or 0
+    if setID then
+        equipIntentAt[setID] = lastEquipSetAt
+    end
+end
+
+-- Who owns the copy currently sitting in an equipped slot when two sets want
+-- the same item ID there and no stronger signal (variant memory, worn flag,
+-- recorded location) settles it? Pure function of global state so every set
+-- resolves to a DIFFERENT copy: the equipped copy can only satisfy one set,
+-- container copies the rest. Order of authority:
+--   1. worn flags (isEquipped),
+--   2. equip intent (which set this addon/UI equipped most recently),
+--   3. deterministic fallback: the lower set ID keeps container copies.
+local function DecideEquippedOwner(setID, invSlot, itemID)
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
+        return nil
+    end
+    local contender = nil
+    for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
+        if otherID ~= setID then
+            local okO, otherIDs = pcall(C_EquipmentSet.GetItemIDs, otherID)
+            if okO and otherIDs and otherIDs[invSlot] == itemID then
+                contender = contender or otherID
+            end
+        end
+    end
+    if not contender then return nil end
+
+    local okM, _, _, _, meWorn = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
+    if okM and meWorn then return "me" end
+    local okC, _, _, _, contenderWorn = pcall(C_EquipmentSet.GetEquipmentSetInfo, contender)
+    if okC and contenderWorn then return "other" end
+
+    local meIntent, contenderIntent = equipIntentAt[setID], equipIntentAt[contender]
+    if meIntent and contenderIntent then
+        if meIntent > contenderIntent then return "me" end
+        return "other"
+    elseif meIntent then
+        return "me"
+    elseif contenderIntent then
+        return "other"
+    end
+
+    if setID < contender then return "other" end
+    return "me"
 end
 
 -- Variant claims from other sets: variants that another set is known to use
@@ -653,47 +699,83 @@ local function GetSetItems(setID)
                 end
             end
             if not chosen and #candidates > 0 then
-                -- Drop equipped copies that another currently-equipped set
-                -- owns (it wants the same item ID in this slot and is worn).
-                local pool = candidates
-                local filtered = {}
-                local droppedEquipped = false
+                -- Separate container copies from the equipped copy. A set that
+                -- is not worn must not claim the wand the player is wearing:
+                -- that copy almost always belongs to whichever outfit IS worn.
+                local containerPool = {}
+                local equippedPool = {}
                 for _, cand in ipairs(candidates) do
                     if cand.locationType == "player" then
                         equippedClaims = equippedClaims or GetOtherSetEquippedClaims(setID)
                         if equippedClaims[invSlot] and equippedClaims[invSlot] == cand.variantKey then
-                            droppedEquipped = true
+                            -- Owned by another currently-worn set; skip it.
                         else
-                            table.insert(filtered, cand)
+                            table.insert(equippedPool, cand)
                         end
                     else
-                        table.insert(filtered, cand)
+                        table.insert(containerPool, cand)
                     end
                 end
-                if droppedEquipped and #filtered > 0 then
-                    pool = filtered
-                end
-                if #pool == 1 then
-                    chosen = pool[1]
-                    -- Only one possible copy left: unambiguous.
-                    confident = true
-                else
-                    -- Several copies of the same item ID exist (e.g. two wand
-                    -- variants). Prefer copies no other set is known to use.
-                    claims = claims or GetOtherSetClaimedVariants(setID)
-                    local preferred = {}
-                    for _, cand in ipairs(pool) do
-                        if not (cand.variantKey and claims[cand.variantKey]) then
-                            table.insert(preferred, cand)
-                        end
-                    end
-                    if #preferred > 0 and #preferred < #pool then
-                        chosen = preferred[1]
+
+                -- Exclusive cross-set assignment: when another set also wants
+                -- this item ID in this slot and no worn flag settles it, the
+                -- equipped copy belongs to exactly one of the two sets.
+                if #equippedPool > 0 then
+                    local owner = DecideEquippedOwner(setID, invSlot, itemID)
+                    if owner == "other" then
+                        equippedPool = {}
+                    elseif owner == "me" then
+                        chosen = equippedPool[1]
                         confident = true
-                    else
-                        chosen = pool[1]
                     end
                 end
+
+                if not chosen then
+                    local pool = {}
+                    if myIsEquipped then
+                        -- Worn set: its own equipped copies come first.
+                        for _, cand in ipairs(equippedPool) do
+                            table.insert(pool, cand)
+                        end
+                    end
+                    for _, cand in ipairs(containerPool) do
+                        table.insert(pool, cand)
+                    end
+                    if not myIsEquipped then
+                        -- Not worn: equipped copy only as a last resort.
+                        for _, cand in ipairs(equippedPool) do
+                            table.insert(pool, cand)
+                        end
+                    end
+
+                    if #pool == 1 then
+                        chosen = pool[1]
+                        -- Only one possible copy left: unambiguous.
+                        confident = true
+                    elseif #pool > 1 then
+                        -- Several copies of the same item ID exist (e.g. two
+                        -- wand variants). Prefer copies no other set uses.
+                        claims = claims or GetOtherSetClaimedVariants(setID)
+                        local preferred = {}
+                        for _, cand in ipairs(pool) do
+                            if not (cand.variantKey and claims[cand.variantKey]) then
+                                table.insert(preferred, cand)
+                            end
+                        end
+                        if #preferred > 0 and #preferred < #pool then
+                            chosen = preferred[1]
+                            confident = true
+                        else
+                            chosen = pool[1]
+                        end
+                    end
+                end
+            end
+
+            if chosen and chosen.confident then
+                -- Recorded locations are Blizzard's own per-set item pointers;
+                -- a pick backed by one (or by being worn) is certain.
+                confident = true
             end
 
             if chosen then
