@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.3"
+EMB.Version = "1.1.4"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -143,24 +143,13 @@ EMB.UnpackLocation = UnpackLocation
 -- up. The equipment set API only exposes base IDs, so variant identity is
 -- derived from item links (ID + display name) and remembered per set.
 
--- Base item ID from an item link, or nil. Returns a number so it can be
--- compared directly with the numeric IDs the set APIs return.
-local function GetItemIDFromLink(link)
-    if type(link) ~= "string" then return nil end
-    local id = string.match(link, "|Hitem:(%d+)")
-    return id and tonumber(id) or nil
-end
-
--- Variant identity for an item link: base item ID plus the display name
--- (which includes the random-enchant suffix). Names are read straight from
--- the link, so no item-info cache lookups are needed. Returns nil when the
--- link is missing or unreadable; callers then fall back to the item ID.
--- Variant identity: prefer the random-property/suffix field from the item
--- string. Suffix is field 7 of the full itemstring, i.e. field 6 after the
--- item ID (modern/classic format: enchant, gem1..gem4, suffix, unique, ...);
--- vanilla-era links (enchant, suffix, unique) use field 2. Unlike the
--- display name it survives clients with broken or empty link names and is
--- stable across languages. Falls back to the name, then to ID-only.
+-- Variant identity for an item link: prefer the random-property/suffix
+-- field from the item string. Suffix is field 7 of the full itemstring,
+-- i.e. field 6 after the item ID (modern/classic format: enchant,
+-- gem1..gem4, suffix, unique, ...); vanilla-era links (enchant, suffix,
+-- unique) use field 2. Unlike the display name it survives clients with
+-- broken or empty link names and is stable across languages. Falls back to
+-- the name, then to ID-only.
 local function GetItemVariantKey(link)
     if type(link) ~= "string" or link == "" then return nil end
     local itemID, args = string.match(link, "|Hitem:(%d+):([^|]*)")
@@ -291,118 +280,6 @@ local function NoteSetEquipIntent(setID)
     if setID then
         equipIntentAt[setID] = lastEquipSetAt
     end
-end
-
--- Who owns the copy currently sitting in an equipped slot when another set
--- wants the same item ID there and no stronger signal (variant memory,
--- recorded location) settles it? Pure function of global state so every set
--- resolves to a DIFFERENT copy: the equipped copy can only satisfy one set,
--- container copies the rest. Order of authority:
---   1. worn flags, but ONLY when they are unambiguous: if this set and a
---      contender both report isEquipped (or neither does), the flags are
---      unreliable (some server shims report every set as worn) and we fall
---      through;
---   2. equip intent (which set this addon/UI equipped most recently);
---   3. deterministic fallback: the lower set ID keeps container copies.
-local function DecideEquippedOwner(setID, invSlot, itemID)
-    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
-        return nil
-    end
-    local okM, _, _, _, meWorn = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
-    meWorn = okM and meWorn and true or false
-
-    local contenderID = nil
-    local contenderWorn = false
-    local newestOtherIntent = nil
-    for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
-        if otherID ~= setID then
-            local okO, otherIDs = pcall(C_EquipmentSet.GetItemIDs, otherID)
-            if okO and otherIDs and otherIDs[invSlot] == itemID then
-                contenderID = contenderID or otherID
-                local okC, _, _, _, worn = pcall(C_EquipmentSet.GetEquipmentSetInfo, otherID)
-                if okC and worn then contenderWorn = true end
-                local intent = equipIntentAt[otherID]
-                if intent and (not newestOtherIntent or intent > newestOtherIntent) then
-                    newestOtherIntent = intent
-                end
-            end
-        end
-    end
-    if not contenderID then return nil end
-
-    if meWorn and not contenderWorn then return "me" end
-    if contenderWorn and not meWorn then return "other" end
-
-    -- Ambiguous worn flags (both or neither report worn): the most recently
-    -- equipped set owns the equipped copy.
-    local meIntent = equipIntentAt[setID]
-    if meIntent and newestOtherIntent then
-        if meIntent > newestOtherIntent then return "me" end
-        return "other"
-    elseif meIntent then
-        return "me"
-    elseif newestOtherIntent then
-        return "other"
-    end
-
-    if setID < contenderID then return "other" end
-    return "me"
-end
-
--- Variant claims from other sets: variants that another set is known to use
--- (from its own remembered transfers/equips), plus variants currently
--- sitting where another set recorded an item in a bag or bank slot.
--- Equipped-slot pointers of other sets are ignored on purpose: equipment
--- sets only record "equipped when saved", which says nothing about which
--- variant is equipped now.
-local function GetOtherSetClaimedVariants(setID)
-    local claims = {}
-    if C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs
-        and C_EquipmentSet.GetItemIDs and C_EquipmentSet.GetItemLocations then
-        for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
-            if otherID ~= setID then
-                local ok, itemIDs, locations = pcall(function()
-                    return C_EquipmentSet.GetItemIDs(otherID), C_EquipmentSet.GetItemLocations(otherID)
-                end)
-                if ok and itemIDs and locations then
-                    for invSlot = 1, 19 do
-                        local itemID = itemIDs[invSlot]
-                        if itemID and itemID > 1 then
-                            local loc = locations[invSlot]
-                            if loc and loc > 1 then
-                                local isPlayer, isBank, isBags, slot, bag, bankBag = UnpackLocation(loc)
-                                if not isPlayer and slot then
-                                    local link = nil
-                                    if isBank then
-                                        link = Container.GetItemLink(bankBag or bag, slot)
-                                    elseif isBags then
-                                        link = Container.GetItemLink(bag, slot)
-                                    end
-                                    if link and GetItemIDFromLink(link) == itemID then
-                                        local variantKey = GetItemVariantKey(link)
-                                        if variantKey then
-                                            claims[variantKey] = true
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    local bySet = GetVariantMemory()
-    if bySet then
-        for otherID, perSet in pairs(bySet) do
-            if otherID ~= setID then
-                for _, variantKey in pairs(perSet) do
-                    claims[variantKey] = true
-                end
-            end
-        end
-    end
-    return claims
 end
 
 -------------------------------------------------------------------------------
@@ -546,238 +423,280 @@ EMB.GetEmptyPlayerBagSlots = GetEmptyPlayerBagSlots
 -- Equipped-slot claims: for every other set that is currently equipped
 -- (isEquipped) and wants the same item ID in one of our set's slots, the
 -- equipped copy belongs to that set. Map: invSlot -> variantKey.
+-------------------------------------------------------------------------------
+-- Exclusive slot-ownership solver
+-------------------------------------------------------------------------------
+
+-- Equip intents older than this no longer attribute the worn copy: the
+-- player may have swapped sets through an untracked UI in the meantime.
+local EQUIP_INTENT_TTL = 600
+
+-- Decide which visible copy of an item belongs to which set in ONE pass
+-- shared by every set listing the item in the same inventory slot, so two
+-- outfits can never resolve to the same copy.
+--
+-- Signals, strongest first:
+--   1. variant memory learned from the set's own transfers/equips;
+--   2. the set's recorded item location, but ONLY for container slots that
+--      currently hold the item - and never when two sets' pointers land on
+--      the same copy (the client records locations per item ID and cannot
+--      tell random-enchant variants apart, so colliding pointers prove
+--      nothing) nor when another set's memory claims that variant;
+--   3. the worn copy, claimable only when exactly one set reports worn or
+--      one set was equipped most recently through a tracked UI. Servers
+--      whose isEquipped flag is true for every set never qualify. Worn
+--      copies are attributed for identity only - transfers never move them;
+--   4. leftover container copies go to leftover sets deterministically
+--      (lowest set ID first, bags before bank). Confident only when the
+--      worn copy is attributed (or absent) and exactly one set is left with
+--      exactly one copy; other picks still move items so a first session
+--      can bootstrap, but never write variant memory.
+--
+-- A set whose remembered variant matches the WORN copy owns that worn copy
+-- and is excluded from container picks: its item is on its back, so every
+-- container copy of the same ID belongs to someone else.
+--
+-- Returns claims[setID] = { candidate = ..., confident = bool, reason = str }.
+local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
+    local claims = {}
+    if not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then return claims end
+
+    -- Every set listing this item in this slot, lowest set ID first.
+    local wanting = {}
+    if C_EquipmentSet.GetEquipmentSetIDs then
+        for _, sid in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
+            local ok, ids = pcall(C_EquipmentSet.GetItemIDs, sid)
+            if ok and ids and ids[invSlot] == itemID then
+                wanting[#wanting + 1] = sid
+            end
+        end
+        table.sort(wanting)
+    elseif setID then
+        wanting[1] = setID
+    end
+
+    -- Gather every visible copy: worn first, then bank (only while open),
+    -- then bags. Slots consumed by an earlier inventory slot are skipped.
+    local copies = {}
+    if GetInventoryItemID("player", invSlot) == itemID then
+        local link = GetInventoryItemLink("player", invSlot)
+        copies[#copies + 1] = {
+            locationType = "player", slot = invSlot,
+            link = link, variantKey = GetItemVariantKey(link),
+        }
+    end
+    if IsBankOpen() then
+        for _, b in ipairs(GetBankBags()) do
+            for s = 1, Container.GetNumSlots(b) do
+                local key = b .. ":" .. s
+                if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
+                    local link = Container.GetItemLink(b, s)
+                    copies[#copies + 1] = {
+                        locationType = "bank", bag = b, slot = s,
+                        link = link, variantKey = GetItemVariantKey(link),
+                    }
+                end
+            end
+        end
+    end
+    for _, b in ipairs(GetPlayerBags()) do
+        for s = 1, Container.GetNumSlots(b) do
+            local key = b .. ":" .. s
+            if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
+                local link = Container.GetItemLink(b, s)
+                copies[#copies + 1] = {
+                    locationType = "bag", bag = b, slot = s,
+                    link = link, variantKey = GetItemVariantKey(link),
+                }
+            end
+        end
+    end
+
+    -- Per-set signals for this slot.
+    local prep = {}
+    for _, sid in ipairs(wanting) do
+        local p = { memory = GetSetVariant(sid, invSlot), intent = equipIntentAt[sid] }
+        if C_EquipmentSet.GetEquipmentSetInfo then
+            local ok, _, _, _, worn = pcall(C_EquipmentSet.GetEquipmentSetInfo, sid)
+            p.worn = ok and worn and true or false
+        end
+        prep[sid] = p
+    end
+
+    -- Variant a set other than sid remembers (any slot): neither a recorded
+    -- pointer nor a fallback pick may take a copy another set is known to
+    -- use - that is how the "moved the OTHER set's wand" bug happened.
+    local memClaimant = {}
+    local bySet = GetVariantMemory()
+    if bySet then
+        for sid, perSet in pairs(bySet) do
+            for _, variantKey in pairs(perSet) do
+                memClaimant[variantKey] = memClaimant[variantKey] or sid
+            end
+        end
+    end
+
+    -- Recorded container pointers mapped to gathered copies.
+    local pointerIdx, contested = {}, {}
+    if C_EquipmentSet.GetItemLocations then
+        for _, sid in ipairs(wanting) do
+            local ok, locs = pcall(C_EquipmentSet.GetItemLocations, sid)
+            if ok and locs then
+                local loc = locs[invSlot]
+                if loc and loc > 1 then
+                    local isPlayer, isBank, isBags, slot, bag, bankBag = UnpackLocation(loc)
+                    if not isPlayer and slot then
+                        local targetBag = isBank and bankBag or bag
+                        if targetBag then
+                            for idx, cand in ipairs(copies) do
+                                if cand.locationType ~= "player"
+                                    and cand.bag == targetBag and cand.slot == slot then
+                                    pointerIdx[sid] = idx
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local seen = {}
+        for _, sid in ipairs(wanting) do
+            local idx = pointerIdx[sid]
+            if idx then
+                if seen[idx] then contested[idx] = true end
+                seen[idx] = true
+            end
+        end
+    end
+
+    local taken = {}       -- [copy index] = claiming set ID
+    local wornMatched = {} -- [set ID] = its memory matched the WORN copy
+    local function claim(sid, idx, confident, reason)
+        taken[idx] = sid
+        claims[sid] = { candidate = copies[idx], confident = confident, reason = reason }
+    end
+
+    local wornIdx = nil
+    for idx, cand in ipairs(copies) do
+        if cand.locationType == "player" then wornIdx = idx break end
+    end
+
+    -- 1. Remembered variants.
+    for _, sid in ipairs(wanting) do
+        local mem = prep[sid].memory
+        if mem then
+            for idx, cand in ipairs(copies) do
+                if not taken[idx] and cand.variantKey == mem then
+                    claim(sid, idx, true, "memory")
+                    if idx == wornIdx then wornMatched[sid] = true end
+                    break
+                end
+            end
+        end
+    end
+
+    -- 2. Verified recorded locations.
+    for _, sid in ipairs(wanting) do
+        local idx = pointerIdx[sid]
+        if idx and not claims[sid] and not contested[idx] and not taken[idx] then
+            local variant = copies[idx].variantKey
+            if not (variant and memClaimant[variant] and memClaimant[variant] ~= sid) then
+                claim(sid, idx, true, "recorded")
+            end
+        end
+    end
+
+    -- 3. The worn copy: only with trustworthy attribution.
+    if wornIdx and not taken[wornIdx] then
+        local wornSets = {}
+        for _, sid in ipairs(wanting) do
+            if prep[sid].worn then wornSets[#wornSets + 1] = sid end
+        end
+        if #wornSets == 1 and not claims[wornSets[1]] then
+            claim(wornSets[1], wornIdx, true, "worn")
+        else
+            local now = (GetTime and GetTime()) or 0
+            local bestSid, bestAt, tied = nil, nil, false
+            for _, sid in ipairs(wanting) do
+                local t = prep[sid].intent
+                if t and (now - t) <= EQUIP_INTENT_TTL then
+                    if bestAt == nil or t > bestAt then
+                        bestSid, bestAt, tied = sid, t, false
+                    elseif t == bestAt then
+                        tied = true
+                    end
+                end
+            end
+            if bestSid and not tied and not claims[bestSid] then
+                claim(bestSid, wornIdx, true, "intent")
+            end
+        end
+    end
+
+    -- 4. Leftover container copies for leftover sets.
+    local leftover = {}
+    for _, sid in ipairs(wanting) do
+        if not claims[sid] and not wornMatched[sid] then
+            leftover[#leftover + 1] = sid
+        end
+    end
+    if #leftover > 0 then
+        local open = {}
+        for idx, cand in ipairs(copies) do
+            if not taken[idx] and cand.locationType ~= "player" then
+                open[#open + 1] = idx
+            end
+        end
+        table.sort(open, function(a, b)
+            local ca, cb = copies[a], copies[b]
+            if ca.locationType ~= cb.locationType then
+                return ca.locationType == "bag"
+            end
+            if (ca.bag or 0) ~= (cb.bag or 0) then return (ca.bag or 0) < (cb.bag or 0) end
+            return (ca.slot or 0) < (cb.slot or 0)
+        end)
+        local wornAttributed = wornIdx == nil or taken[wornIdx] ~= nil
+        for i, sid in ipairs(leftover) do
+            if open[i] then
+                local confident = wornAttributed and #leftover == 1 and #open == 1
+                claim(sid, open[i], confident, "fallback")
+            end
+        end
+    end
+
+    return claims
+end
+
 local function GetSetItems(setID)
     local items = {}
     if not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then
         return items
     end
-
     local okIDs, itemIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
     if not okIDs or not itemIDs then return items end
-    local locations = nil
-    if C_EquipmentSet.GetItemLocations then
-        local okLocs, locs = pcall(C_EquipmentSet.GetItemLocations, setID)
-        if okLocs then locations = locs end
-    end
 
-    local usedBagSlots = {} -- prevent double-matching identical items to same physical slot
-    local claims = nil -- lazy: variants claimed by other sets
-    local myIsEquipped = false
-    if C_EquipmentSet.GetEquipmentSetInfo then
-        local okInfo, _, _, _, isEq = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
-        if okInfo then
-            myIsEquipped = isEq and true or false
-        end
-    end
-
+    local usedBagSlots = {} -- prevent double-matching identical items to the same physical slot
     for invSlot = 1, 19 do
         local itemID = itemIDs[invSlot]
         if itemID and itemID > 1 then
-            local expectedVariant = GetSetVariant(setID, invSlot)
-            local candidates = {}
-            local hasEquippedCandidate = false
-
-            -- 1. The bag/bank slot (or equipped slot) where the set recorded
-            --    this item. Only counts while it still holds a matching item.
-            local loc = locations and locations[invSlot]
-            if loc and loc > 1 then
-                local isPlayer, isBank, isBags, slot, bag, bankBag = UnpackLocation(loc)
-                if isPlayer then
-                    if GetInventoryItemID("player", invSlot) == itemID then
-                        local link = GetInventoryItemLink("player", invSlot)
-                        hasEquippedCandidate = true
-                        table.insert(candidates, {
-                            locationType = "player",
-                            slot = invSlot,
-                            link = link,
-                            variantKey = GetItemVariantKey(link),
-                            -- Only certain while this set is actually worn;
-                            -- saved "equipped" pointers go stale when another
-                            -- outfit (with a different wand variant) is worn.
-                            confident = myIsEquipped,
-                        })
-                    end
-                elseif isBank then
-                    local targetBag = bankBag
-                    if targetBag and slot and Container.GetItemID(targetBag, slot) == itemID then
-                        local link = Container.GetItemLink(targetBag, slot)
-                        table.insert(candidates, {
-                            locationType = "bank",
-                            bag = targetBag,
-                            slot = slot,
-                            link = link,
-                            variantKey = GetItemVariantKey(link),
-                            confident = true,
-                        })
-                    end
-                elseif isBags then
-                    if bag and slot and Container.GetItemID(bag, slot) == itemID then
-                        local link = Container.GetItemLink(bag, slot)
-                        table.insert(candidates, {
-                            locationType = "bag",
-                            bag = bag,
-                            slot = slot,
-                            link = link,
-                            variantKey = GetItemVariantKey(link),
-                            confident = true,
-                        })
-                    end
-                end
-            end
-
-            -- 2. Fallback: equipped slot directly.
-            if not hasEquippedCandidate and GetInventoryItemID("player", invSlot) == itemID then
-                local link = GetInventoryItemLink("player", invSlot)
-                table.insert(candidates, {
-                    locationType = "player",
-                    slot = invSlot,
-                    link = link,
-                    variantKey = GetItemVariantKey(link),
-                    confident = myIsEquipped,
-                })
-            end
-
-            -- 3. Fallback: collect bank copies (bank must be open).
-            if IsBankOpen() then
-                for _, b in ipairs(GetBankBags()) do
-                    local nSlots = Container.GetNumSlots(b)
-                    for s = 1, nSlots do
-                        local key = b .. ":" .. s
-                        if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
-                            local link = Container.GetItemLink(b, s)
-                            table.insert(candidates, {
-                                locationType = "bank",
-                                bag = b,
-                                slot = s,
-                                link = link,
-                                variantKey = GetItemVariantKey(link),
-                            })
-                        end
-                    end
-                end
-            end
-
-            -- 4. Fallback: collect player bag copies.
-            for _, b in ipairs(GetPlayerBags()) do
-                local nSlots = Container.GetNumSlots(b)
-                for s = 1, nSlots do
-                    local key = b .. ":" .. s
-                    if not usedBagSlots[key] and Container.GetItemID(b, s) == itemID then
-                        local link = Container.GetItemLink(b, s)
-                        table.insert(candidates, {
-                            locationType = "bag",
-                            bag = b,
-                            slot = s,
-                            link = link,
-                            variantKey = GetItemVariantKey(link),
-                        })
-                    end
-                end
-            end
-
-            -- Pick the candidate that actually belongs to this set. Candidates
-            -- are gathered in priority order (recorded location, equipped,
-            -- bank, bags), so the first survivor wins.
-            local chosen = nil
-            local confident = false
-            if expectedVariant then
-                -- The remembered variant (learned from this set's own
-                -- transfers and equip swaps) is the strongest signal.
-                for _, cand in ipairs(candidates) do
-                    if cand.variantKey == expectedVariant then
-                        chosen = cand
-                        confident = true
-                        break
-                    end
-                end
-            end
-            if not chosen and #candidates > 0 then
-                -- Separate the equipped copy from container copies. A set that
-                -- is not worn must not claim the wand the player is wearing:
-                -- that copy almost always belongs to whichever outfit IS worn.
-                local containerPool = {}
-                local equippedPool = {}
-                for _, cand in ipairs(candidates) do
-                    if cand.locationType == "player" then
-                        table.insert(equippedPool, cand)
-                    else
-                        table.insert(containerPool, cand)
-                    end
-                end
-
-                -- Exclusive cross-set assignment: when another set also wants
-                -- this item ID in this slot and no worn flag settles it, the
-                -- equipped copy belongs to exactly one of the two sets.
-                if #equippedPool > 0 then
-                    local owner = DecideEquippedOwner(setID, invSlot, itemID)
-                    if owner == "other" then
-                        equippedPool = {}
-                    elseif owner == "me" then
-                        chosen = equippedPool[1]
-                        confident = true
-                    end
-                end
-
-                if not chosen then
-                    local pool = {}
-                    local function addAll(list)
-                        for _, cand in ipairs(list) do
-                            table.insert(pool, cand)
-                        end
-                    end
-                    if myIsEquipped then
-                        -- Worn set: its own equipped copies come first.
-                        addAll(equippedPool)
-                    end
-                    addAll(containerPool)
-                    if not myIsEquipped then
-                        -- Not worn: equipped copy only as a last resort.
-                        addAll(equippedPool)
-                    end
-
-                    if #pool == 1 then
-                        chosen = pool[1]
-                        -- Only one possible copy left: unambiguous.
-                        confident = true
-                    elseif #pool > 1 then
-                        -- Several copies of the same item ID exist (e.g. two
-                        -- wand variants). Prefer copies no other set uses.
-                        claims = claims or GetOtherSetClaimedVariants(setID)
-                        local preferred = {}
-                        for _, cand in ipairs(pool) do
-                            if not (cand.variantKey and claims[cand.variantKey]) then
-                                table.insert(preferred, cand)
-                            end
-                        end
-                        if #preferred > 0 and #preferred < #pool then
-                            chosen = preferred[1]
-                            confident = true
-                        else
-                            chosen = pool[1]
-                        end
-                    end
-                end
-            end
-
-            if chosen and chosen.confident then
-                -- Recorded locations are Blizzard's own per-set item pointers;
-                -- a pick backed by one (or by being worn) is certain.
-                confident = true
-            end
-
+            local claims = ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
+            local chosen = claims[setID]
             if chosen then
-                if chosen.locationType ~= "player" then
-                    usedBagSlots[chosen.bag .. ":" .. chosen.slot] = true
+                local cand = chosen.candidate
+                if cand.locationType ~= "player" then
+                    usedBagSlots[cand.bag .. ":" .. cand.slot] = true
                 end
                 table.insert(items, {
                     invSlot = invSlot,
                     itemID = itemID,
-                    variantKey = chosen.variantKey,
-                    variantConfident = confident and chosen.variantKey ~= nil,
-                    locationType = chosen.locationType,
-                    bag = chosen.bag,
-                    slot = chosen.slot,
-                    link = chosen.link,
+                    variantKey = cand.variantKey,
+                    variantConfident = chosen.confident and cand.variantKey ~= nil,
+                    locationType = cand.locationType,
+                    bag = cand.bag,
+                    slot = cand.slot,
+                    link = cand.link,
+                    reason = chosen.reason,
                 })
             else
                 table.insert(items, {
@@ -1020,18 +939,12 @@ function EMB.DepositSet(setID, uniqueOnly)
     for _, item in ipairs(items) do
         local isUnique = not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)
         if not uniqueOnly or isUnique then
-            if item.locationType == "player"
-                and InventorySlotHoldsItem(item.slot, item.itemID, item.variantKey) then
-                table.insert(toDeposit, {
-                    actionType = "EQUIP_TO_BANK",
-                    setID = setID,
-                    invSlot = item.slot,
-                    itemID = item.itemID,
-                    variantKey = item.variantKey,
-                    variantConfident = item.variantConfident,
-                    itemLink = item.link,
-                })
-            elseif item.locationType == "bag"
+            -- Worn pieces are never touched by right-click deposits: with
+            -- unreliable worn flags a mis-attributed equipped item would be
+            -- pulled off the character (the reported "moved set 2's wand"
+            -- bug). Equipped gear can only be banked explicitly via
+            -- DepositAllSets.
+            if item.locationType == "bag"
                 and SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
                 local info = Container.GetItemInfo(item.bag, item.slot)
                 if not (info and info.isLocked) then
@@ -2190,9 +2103,10 @@ local function DebugPrintSetResolution(setID)
         else
             where = tostring(item.locationType)
         end
-        PrintMessage(string.format("slot %s: id %s @ %s | variant=%s | confident=%s | %s",
+        PrintMessage(string.format("slot %s: id %s @ %s | variant=%s | confident=%s | via=%s | %s",
             tostring(item.invSlot), tostring(item.itemID), where,
-            tostring(item.variantKey), tostring(item.variantConfident), tostring(item.link)))
+            tostring(item.variantKey), tostring(item.variantConfident), tostring(item.reason or "?"),
+            tostring(item.link)))
     end
 end
 
