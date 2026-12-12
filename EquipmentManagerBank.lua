@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.6"
+EMB.Version = "1.1.7"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -205,7 +205,7 @@ end
 -- Bump when the meaning of remembered variants changes. Memory written by
 -- older builds may attribute variants to the wrong sets (the broken 1.1.x
 -- ownership code), so it is discarded once per version bump.
-local VARIANT_MEMORY_VERSION = 2
+local VARIANT_MEMORY_VERSION = 3
 
 local function GetVariantMemory()
     if type(EquipmentManagerBankDB) ~= "table" then return nil end
@@ -236,6 +236,25 @@ local function RecordSetVariant(setID, invSlot, variantKey)
     end
 end
 
+-- A verified transfer physically moved a variant: it now belongs to the
+-- acting set, and any OTHER set still remembering it is stale (leftover
+-- poison from broken builds or outdated swaps). Evict before recording so
+-- memory stays single-owner and self-correcting.
+local function EvictVariantFromOtherSets(setID, variantKey)
+    if not setID or not variantKey then return end
+    local bySet = GetVariantMemory()
+    if not bySet then return end
+    for sid, perSet in pairs(bySet) do
+        if sid ~= setID then
+            for slot, key in pairs(perSet) do
+                if key == variantKey then
+                    perSet[slot] = nil
+                end
+            end
+        end
+    end
+end
+
 local function GetSetVariant(setID, invSlot)
     if not setID or not invSlot then return nil end
     local bySet = GetVariantMemory()
@@ -259,34 +278,16 @@ local function PruneVariantMemory()
     end
 end
 
--- Remember which variant each equipped slot holds for a set right after it
--- was equipped (the equipment manager resolves variants when swapping).
-local function SnapshotEquippedVariants(setID)
-    if not setID or not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then return end
-    local ok, itemIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
-    if not ok or not itemIDs then return end
-    for invSlot = 1, 19 do
-        local itemID = itemIDs[invSlot]
-        if itemID and itemID > 1 and GetInventoryItemID("player", invSlot) == itemID then
-            local variantKey = GetItemVariantKey(GetInventoryItemLink("player", invSlot))
-            if variantKey then
-                RecordSetVariant(setID, invSlot, variantKey)
-            end
-        end
-    end
-end
-
 -- Equip attribution: the addon remembers which set it last triggered an
--- equip for, so the EQUIPMENT_SWAP_FINISHED snapshot lands on that set.
-local lastEquipSetID = nil
-local lastEquipSetAt = 0
+-- equip for, so the worn copy can be attributed to that set. NOTE: equipped
+-- variants are deliberately NOT learned at swap-finish - swap engines that
+-- match by item ID leave a wrong variant worn, and snapshotting it would
+-- write poison into variant memory.
 local equipIntentAt = {} -- [setID] = time of last equip intent
 
 local function NoteSetEquipIntent(setID)
-    lastEquipSetID = setID
-    lastEquipSetAt = (GetTime and GetTime()) or 0
-    if setID then
-        equipIntentAt[setID] = lastEquipSetAt
+    if setID and GetTime then
+        equipIntentAt[setID] = GetTime()
     end
 end
 
@@ -542,15 +543,21 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, direct
 
     -- Variant a set other than sid remembers (any slot): neither a recorded
     -- pointer nor a fallback pick may take a copy another set is known to
-    -- use - that is how the "moved the OTHER set's wand" bug happened.
-    local memClaimant = {}
+    -- use - that is how the "moved the OTHER set's wand" bug happened. A
+    -- variant remembered by MORE than one set is corruption (broken builds
+    -- could write it): nobody may claim it confidently at all.
+    local memClaimant, memClaimantCount = {}, {}
     local bySet = GetVariantMemory()
     if bySet then
         for sid, perSet in pairs(bySet) do
             for _, variantKey in pairs(perSet) do
+                memClaimantCount[variantKey] = (memClaimantCount[variantKey] or 0) + 1
                 memClaimant[variantKey] = memClaimant[variantKey] or sid
             end
         end
+    end
+    local function isMemoryPoisoned(variantKey)
+        return variantKey ~= nil and (memClaimantCount[variantKey] or 0) > 1
     end
 
     -- Recorded container pointers mapped to gathered copies.
@@ -652,10 +659,11 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, direct
     end
 
     -- 1. Remembered variants. A stale entry (e.g. written by a broken
-    --    build) must never take the worn copy that another set owns.
+    --    build) must never take the worn copy that another set owns, and a
+    --    variant claimed by two sets is corrupted: nobody learns from it.
     for _, sid in ipairs(wanting) do
         local mem = prep[sid].memory
-        if mem then
+        if mem and not isMemoryPoisoned(mem) then
             for idx, cand in ipairs(copies) do
                 if not taken[idx] and cand.variantKey == mem
                     and not (idx == wornIdx and wornOwner ~= nil and wornOwner ~= sid) then
@@ -672,7 +680,8 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, direct
         local idx = pointerIdx[sid]
         if idx and not claims[sid] and not contested[idx] and not taken[idx] then
             local variant = copies[idx].variantKey
-            if not (variant and memClaimant[variant] and memClaimant[variant] ~= sid) then
+            if not isMemoryPoisoned(variant)
+                and not (variant and memClaimant[variant] and memClaimant[variant] ~= sid) then
                 claim(sid, idx, true, "recorded")
             end
         end
@@ -858,6 +867,7 @@ local function ProcessNextTransfer()
             end
         end
         if moved and action.variantConfident then
+            EvictVariantFromOtherSets(action.setID, action.variantKey)
             RecordSetVariant(action.setID, action.invSlot, action.variantKey)
         end
     end
@@ -2108,14 +2118,7 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
         HookBankFrameVisibility()
         HookActionBarButtons()
     elseif event == "PLAYER_EQUIPMENT_CHANGED" or event == "EQUIPMENT_SWAP_FINISHED" or event == "EQUIPMENT_SETS_CHANGED" then
-        if event == "EQUIPMENT_SWAP_FINISHED" then
-            -- Snapshot the equipped variants for the set this addon just
-            -- equipped, so future deposits/withdrawals pick exact variants.
-            if arg1 ~= false and lastEquipSetID and (GetTime() - lastEquipSetAt) < 15 then
-                pcall(SnapshotEquippedVariants, lastEquipSetID)
-            end
-            lastEquipSetID = nil
-        elseif event == "EQUIPMENT_SETS_CHANGED" then
+        if event == "EQUIPMENT_SETS_CHANGED" then
             pcall(PruneVariantMemory)
         end
         HookActionBarButtons()
