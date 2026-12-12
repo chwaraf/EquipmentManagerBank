@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.5"
+EMB.Version = "1.1.6"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -202,8 +202,17 @@ end
 -- ID because both are only unique per character. Learned from the set's own
 -- bank transfers and equip swaps; closes the gap left by C_EquipmentSet,
 -- which never reveals which variant a set was saved with.
+-- Bump when the meaning of remembered variants changes. Memory written by
+-- older builds may attribute variants to the wrong sets (the broken 1.1.x
+-- ownership code), so it is discarded once per version bump.
+local VARIANT_MEMORY_VERSION = 2
+
 local function GetVariantMemory()
     if type(EquipmentManagerBankDB) ~= "table" then return nil end
+    if EquipmentManagerBankDB.VariantMemoryVersion ~= VARIANT_MEMORY_VERSION then
+        EquipmentManagerBankDB.VariantMemory = nil
+        EquipmentManagerBankDB.VariantMemoryVersion = VARIANT_MEMORY_VERSION
+    end
     local playerKey = ((UnitName and UnitName("player")) or "?") .. "-" .. ((GetRealmName and GetRealmName()) or "?")
     local byPlayer = EquipmentManagerBankDB.VariantMemory
     if type(byPlayer) ~= "table" then
@@ -425,7 +434,6 @@ EMB.GetEmptyPlayerBagSlots = GetEmptyPlayerBagSlots
 -------------------------------------------------------------------------------
 -- Exclusive slot-ownership solver
 -------------------------------------------------------------------------------
-
 -- Equip intents older than this no longer attribute the worn copy: the
 -- player may have swapped sets through an untracked UI in the meantime.
 local EQUIP_INTENT_TTL = 600
@@ -435,28 +443,38 @@ local EQUIP_INTENT_TTL = 600
 -- outfits can never resolve to the same copy.
 --
 -- Signals, strongest first:
---   1. variant memory learned from the set's own transfers/equips;
+--   1. variant memory learned from the set's own transfers/equips - but a
+--      memory entry may never claim the worn copy owned by another set
+--      (stale entries from broken builds must not steal worn wands);
 --   2. the set's recorded item location, but ONLY for container slots that
 --      currently hold the item - and never when two sets' pointers land on
 --      the same copy (the client records locations per item ID and cannot
 --      tell random-enchant variants apart, so colliding pointers prove
 --      nothing) nor when another set's memory claims that variant;
---   3. the worn copy, claimable only when exactly one set reports worn or
---      one set was equipped most recently through a tracked UI. Servers
---      whose isEquipped flag is true for every set never qualify. Worn
---      copies are attributed for identity only - transfers never move them;
+--   3. the worn copy, attributed to exactly one set by: unambiguous worn
+--      flags, the newest tracked equip intent, or a pointer-profile vote
+--      (a set saved while worn records mostly equipped locations). Worn
+--      copies are attributed for identity only;
 --   4. leftover container copies go to leftover sets deterministically
---      (lowest set ID first, bags before bank). Confident only when the
---      worn copy is attributed (or absent) and exactly one set is left with
---      exactly one copy; other picks still move items so a first session
---      can bootstrap, but never write variant memory.
+--      (the requested set first, then lowest set ID; bags before bank,
+--      bank first for withdrawals). Confident only when the worn copy is
+--      attributed (or absent) and exactly one set is left with exactly one
+--      copy; other picks still move items so a first session can bootstrap,
+--      but never write variant memory. While the worn copy exists but stays
+--      unattributed, deposits refuse to gamble on bag copies (banking the
+--      other outfit's wand is the worst failure mode); withdrawals may
+--      still take the banked copy because the click itself expresses the
+--      player's intent.
 --
 -- A set whose remembered variant matches the WORN copy owns that worn copy
 -- and is excluded from container picks: its item is on its back, so every
 -- container copy of the same ID belongs to someone else.
 --
+-- directionHint: "deposit" or "withdraw" from the calling transfer, nil
+-- elsewhere; it only shapes the leftover pass described above.
+--
 -- Returns claims[setID] = { candidate = ..., confident = bool, reason = str }.
-local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
+local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, directionHint)
     local claims = {}
     if not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then return claims end
 
@@ -581,12 +599,66 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
         if cand.locationType == "player" then wornIdx = idx break end
     end
 
-    -- 1. Remembered variants.
+    -- Who may claim the worn copy? Worn flags only when unambiguous; else
+    -- the newest tracked equip intent; else a pointer-profile vote: a set
+    -- saved while worn records mostly equipped locations, so the set with
+    -- strictly more equipped pointers counts as the worn one. This replaces
+    -- the isEquipped flag on servers that report it for every set.
+    local wornOwner, wornReason = nil, nil
+    local wornFlagSets = {}
+    for _, sid in ipairs(wanting) do
+        if prep[sid].worn then wornFlagSets[#wornFlagSets + 1] = sid end
+    end
+    if #wornFlagSets == 1 then
+        wornOwner, wornReason = wornFlagSets[1], "worn"
+    else
+        local now = (GetTime and GetTime()) or 0
+        local bestSid, bestAt, tied = nil, nil, false
+        for _, sid in ipairs(wanting) do
+            local t = prep[sid].intent
+            if t and (now - t) <= EQUIP_INTENT_TTL then
+                if bestAt == nil or t > bestAt then
+                    bestSid, bestAt, tied = sid, t, false
+                elseif t == bestAt then
+                    tied = true
+                end
+            end
+        end
+        if bestSid and not tied then
+            wornOwner, wornReason = bestSid, "intent"
+        elseif #wanting > 1 and C_EquipmentSet.GetItemLocations then
+            local voteSid, voteCount, voteTie = nil, -1, false
+            for _, sid in ipairs(wanting) do
+                local ok, locs = pcall(C_EquipmentSet.GetItemLocations, sid)
+                local playerPtrs = 0
+                if ok and locs then
+                    for slot2 = 1, 19 do
+                        local loc = locs[slot2]
+                        if loc and loc > 1 and UnpackLocation(loc) then
+                            playerPtrs = playerPtrs + 1
+                        end
+                    end
+                end
+                if playerPtrs > voteCount then
+                    voteSid, voteCount, voteTie = sid, playerPtrs, false
+                elseif playerPtrs == voteCount then
+                    voteTie = true
+                end
+            end
+            if voteSid and voteCount > 0 and not voteTie then
+                wornOwner, wornReason = voteSid, "pointers"
+            end
+        end
+    end
+
+    -- 1. Remembered variants. A stale entry (e.g. written by a broken
+    --    build) must never take the worn copy that another set owns.
     for _, sid in ipairs(wanting) do
         local mem = prep[sid].memory
         if mem then
             for idx, cand in ipairs(copies) do
-                if not taken[idx] and cand.variantKey == mem then
+                if not taken[idx] and cand.variantKey == mem
+                    and not (idx == wornIdx and wornOwner ~= nil and wornOwner ~= sid) then
                     claim(sid, idx, true, "memory")
                     if idx == wornIdx then wornMatched[sid] = true end
                     break
@@ -607,33 +679,14 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
     end
 
     -- 3. The worn copy: only with trustworthy attribution.
-    if wornIdx and not taken[wornIdx] then
-        local wornSets = {}
-        for _, sid in ipairs(wanting) do
-            if prep[sid].worn then wornSets[#wornSets + 1] = sid end
-        end
-        if #wornSets == 1 and not claims[wornSets[1]] then
-            claim(wornSets[1], wornIdx, true, "worn")
-        else
-            local now = (GetTime and GetTime()) or 0
-            local bestSid, bestAt, tied = nil, nil, false
-            for _, sid in ipairs(wanting) do
-                local t = prep[sid].intent
-                if t and (now - t) <= EQUIP_INTENT_TTL then
-                    if bestAt == nil or t > bestAt then
-                        bestSid, bestAt, tied = sid, t, false
-                    elseif t == bestAt then
-                        tied = true
-                    end
-                end
-            end
-            if bestSid and not tied and not claims[bestSid] then
-                claim(bestSid, wornIdx, true, "intent")
-            end
-        end
+    if wornIdx and not taken[wornIdx] and wornOwner and not claims[wornOwner] then
+        claim(wornOwner, wornIdx, true, wornReason)
     end
 
-    -- 4. Leftover container copies for leftover sets.
+    -- 4. Leftover container copies for leftover sets: the requested set
+    --    first, then lowest set ID; bags before bank (bank first for
+    --    withdrawals). While the worn copy exists but could not be
+    --    attributed, deposits refuse to gamble on bag copies.
     local leftover = {}
     for _, sid in ipairs(wanting) do
         if not claims[sid] and not wornMatched[sid] then
@@ -641,6 +694,22 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
         end
     end
     if #leftover > 0 then
+        local wornUnattributed = wornIdx ~= nil and taken[wornIdx] == nil
+        if wornUnattributed and directionHint == "deposit" then
+            for i = #leftover, 1, -1 do
+                if leftover[i] == setID then
+                    table.remove(leftover, i)
+                end
+            end
+        end
+        -- Only actual transfers (with a direction hint) prioritize the
+        -- requested set; neutral resolution stays deterministic (lowest set
+        -- ID) so every set's view agrees regardless of query order.
+        table.sort(leftover, function(a, b)
+            if directionHint and a == setID then return true end
+            if directionHint and b == setID then return false end
+            return a < b
+        end)
         local open = {}
         for idx, cand in ipairs(copies) do
             if not taken[idx] and cand.locationType ~= "player" then
@@ -650,15 +719,17 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
         table.sort(open, function(a, b)
             local ca, cb = copies[a], copies[b]
             if ca.locationType ~= cb.locationType then
+                if directionHint == "withdraw" then
+                    return ca.locationType == "bank"
+                end
                 return ca.locationType == "bag"
             end
             if (ca.bag or 0) ~= (cb.bag or 0) then return (ca.bag or 0) < (cb.bag or 0) end
             return (ca.slot or 0) < (cb.slot or 0)
         end)
-        local wornAttributed = wornIdx == nil or taken[wornIdx] ~= nil
         for i, sid in ipairs(leftover) do
             if open[i] then
-                local confident = wornAttributed and #leftover == 1 and #open == 1
+                local confident = (not wornUnattributed) and #leftover == 1 and #open == 1
                 claim(sid, open[i], confident, "fallback")
             end
         end
@@ -667,7 +738,7 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
     return claims
 end
 
-local function GetSetItems(setID)
+local function GetSetItems(setID, directionHint)
     local items = {}
     if not (C_EquipmentSet and C_EquipmentSet.GetItemIDs) then
         return items
@@ -679,7 +750,7 @@ local function GetSetItems(setID)
     for invSlot = 1, 19 do
         local itemID = itemIDs[invSlot]
         if itemID and itemID > 1 then
-            local claims = ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots)
+            local claims = ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, directionHint)
             local chosen = claims[setID]
             if chosen then
                 local cand = chosen.candidate
@@ -934,7 +1005,7 @@ function EMB.DepositSet(setID, uniqueOnly)
     end
 
     local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
-    local items = GetSetItems(setID)
+    local items = GetSetItems(setID, "deposit")
     local otherSetKeys = uniqueOnly and GetOtherSetKeys(setID) or {}
 
     local toDeposit = {}
@@ -1006,7 +1077,7 @@ function EMB.WithdrawSet(setID, uniqueOnly)
     end
 
     local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
-    local items = GetSetItems(setID)
+    local items = GetSetItems(setID, "withdraw")
     local otherSetKeys = uniqueOnly and GetOtherSetKeys(setID) or {}
 
     local toWithdraw = {}
