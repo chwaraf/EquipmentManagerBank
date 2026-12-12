@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.4"
+EMB.Version = "1.1.5"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -22,13 +22,12 @@ EMB.Strings = {
     TooltipEquip = "Left-click: Equip this set.",
     TooltipManagerRightClick = "Right-click: Open set and bank options.",
     TooltipBankRequired = "Bank actions are available only while a bank is open.",
-    TooltipActionBarRightClick = "At the bank, right-click: Withdraw this set if banked; otherwise deposit unique items from bags.",
+    TooltipActionBarRightClick = "At the bank, right-click: Withdraw this set if banked; otherwise deposit it (bags, and worn pieces when their set is certain).",
     TooltipActionBarModifiedRightClick = "At the bank, Ctrl+Shift+right-click: Transfer other-set items (withdraw if banked; otherwise deposit from bags).",
     WithdrawAll = "Withdraw All",
     MustBeAtBank = "You must have your bank open to use bank options",
     NoItemsToDeposit = "No items in set '%s' to deposit.",
     NoUniqueItems = "No unique items in set '%s' to deposit.",
-    NoUniqueBagItems = "No unique items in the bags for set '%s' to deposit.",
     NoItemsToWithdraw = "No items in set '%s' found in the bank.",
     NoUniqueItemsToWithdraw = "No unique items in set '%s' found in the bank.",
     NoOtherSetItems = "No items for other sets found in the bank or your bags.",
@@ -833,7 +832,10 @@ end
 local function GetSetItemKeys(setID)
     local keys = {}
     for _, item in ipairs(GetSetItems(setID)) do
-        if item.variantKey then
+        if item.locationType == "missing" then
+            -- The set holds no copy of this item at all: it must not claim
+            -- exclusivity over any variant or block the item ID for others.
+        elseif item.variantKey then
             keys[item.variantKey] = true
         else
             keys[tostring(item.itemID)] = true
@@ -937,14 +939,30 @@ function EMB.DepositSet(setID, uniqueOnly)
 
     local toDeposit = {}
     for _, item in ipairs(items) do
-        local isUnique = not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)
+        -- Confident solver claims are exclusive by construction and always
+        -- depositable; fallback guesses still defer to other sets' variants.
+        local isUnique = item.variantConfident
+            or not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)
         if not uniqueOnly or isUnique then
-            -- Worn pieces are never touched by right-click deposits: with
-            -- unreliable worn flags a mis-attributed equipped item would be
-            -- pulled off the character (the reported "moved set 2's wand"
-            -- bug). Equipped gear can only be banked explicitly via
-            -- DepositAllSets.
-            if item.locationType == "bag"
+            if item.locationType == "player" then
+                -- Bank a worn piece only when its attribution is certain
+                -- (remembered variant, unambiguous worn flag, or tracked
+                -- equip intent). Guesses never claim worn copies, so a
+                -- deposit can never strip another outfit's item (the
+                -- reported "moved set 2's wand" bug).
+                if item.variantConfident
+                    and InventorySlotHoldsItem(item.slot, item.itemID, item.variantKey) then
+                    table.insert(toDeposit, {
+                        actionType = "EQUIP_TO_BANK",
+                        setID = setID,
+                        invSlot = item.slot,
+                        itemID = item.itemID,
+                        variantKey = item.variantKey,
+                        variantConfident = item.variantConfident,
+                        itemLink = item.link,
+                    })
+                end
+            elseif item.locationType == "bag"
                 and SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
                 local info = Container.GetItemInfo(item.bag, item.slot)
                 if not (info and info.isLocked) then
@@ -980,54 +998,6 @@ function EMB.DepositSet(setID, uniqueOnly)
     StartTransfers(actions, string.format(EMB.Strings.Depositing, #actions, desc, setName))
 end
 
--- Action-bar smart banking deposits unique bagged items when the set has no banked pieces.
-function EMB.DepositUniqueBagItems(setID)
-    if not IsBankOpen() then
-        PrintMessage(EMB.Strings.MustBeAtBank)
-        return
-    end
-
-    local setName = (C_EquipmentSet.GetEquipmentSetInfo and C_EquipmentSet.GetEquipmentSetInfo(setID)) or "Set"
-    local items = GetSetItems(setID)
-    local toDeposit = {}
-
-    for _, item in ipairs(items) do
-        -- Deposit every bag copy the resolution attributed to this set.
-        -- Ownership (which variant/copy belongs here vs. another set) is
-        -- already decided exclusively inside GetSetItems, so no further
-        -- "is it shared?" filtering happens here: items the set wears or
-        -- that belong to another worn set resolve to "missing"/other copies
-        -- and never enter this queue.
-        if item.locationType == "bag"
-            and SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
-            local info = Container.GetItemInfo(item.bag, item.slot)
-            if not (info and info.isLocked) then
-                table.insert(toDeposit, {
-                    actionType = "BAG_TO_BANK",
-                    setID = setID,
-                    invSlot = item.invSlot,
-                    fromBag = item.bag,
-                    fromSlot = item.slot,
-                    itemID = item.itemID,
-                    variantKey = item.variantKey,
-                    variantConfident = item.variantConfident,
-                    itemLink = item.link,
-                })
-            end
-        end
-    end
-
-    if #toDeposit == 0 then
-        PrintMessage(string.format(EMB.Strings.NoUniqueBagItems, setName))
-        return
-    end
-
-    local actions = AssignTargetSlots(toDeposit, GetEmptyBankSlots(), "bank", "deposit")
-    if not actions then return end
-
-    StartTransfers(actions, string.format(EMB.Strings.Depositing, #actions, "unique items", setName))
-end
-
 -- Withdraw items for this set from the bank. With uniqueOnly, leave shared items alone.
 function EMB.WithdrawSet(setID, uniqueOnly)
     if not IsBankOpen() then
@@ -1041,7 +1011,11 @@ function EMB.WithdrawSet(setID, uniqueOnly)
 
     local toWithdraw = {}
     for _, item in ipairs(items) do
-        if item.locationType == "bank" and (not uniqueOnly or not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)) then
+        -- Confident solver claims are exclusive by construction; fallback
+        -- guesses still defer to other sets' variants.
+        if item.locationType == "bank" and (not uniqueOnly
+            or item.variantConfident
+            or not KeyMapHasItem(otherSetKeys, item.itemID, item.variantKey)) then
             if SlotHoldsItem(item.bag, item.slot, item.itemID, item.variantKey) then
                 table.insert(toWithdraw, {
                     actionType = "BANK_TO_BAG",
@@ -1811,8 +1785,9 @@ local function HandleEquipmentSetBankClick(setID, otherSets)
         end
     end
 
-    -- Otherwise, deposit only unique pieces of the set that are in player bags.
-    EMB.DepositUniqueBagItems(setID)
+    -- Otherwise, deposit the set's own pieces: bagged copies plus worn ones
+    -- whose attribution is certain (own remembered variant or tracked equip).
+    EMB.DepositSet(setID, true)
 end
 
 local function RegisterActionBarButton(button)
@@ -2038,6 +2013,7 @@ end
 
 eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
     if event == "PLAYER_LOGIN" then
+        PrintMessage("EquipmentManagerBank " .. tostring(EMB.Version or "?") .. " loaded")
         HookEquipmentManagerPane()
         HookBankFrameVisibility()
         HookActionBarButtons()
@@ -2139,12 +2115,18 @@ SlashCmdList["EQUIPMENTMANAGERBANK"] = function(msg)
         else
             PrintMessage("Equipment set '" .. arg .. "' not found.")
         end
+    elseif cmd == "forget" then
+        if type(EquipmentManagerBankDB) == "table" then
+            EquipmentManagerBankDB.VariantMemory = {}
+            PrintMessage("EquipmentManagerBank: forgotten all remembered item variants.")
+        end
     elseif cmd == "help" then
         PrintMessage("Commands:")
         PrintMessage("  /eqbank - Toggle Character Frame Equipment Manager")
         PrintMessage("  /eqbank deposit <SetName> - Deposit items for a set into the bank")
         PrintMessage("  /eqbank debug <SetName> - Show how the addon resolves the set's items")
         PrintMessage("  /eqbank withdraw <SetName> - Withdraw set items from the bank")
+        PrintMessage("  /eqbank forget - Forget all remembered item variants")
         PrintMessage("  Right-click an equipment set for equip and bank options.")
         PrintMessage("  At the bank, right-click a set icon to withdraw it or deposit unique bag items.")
         PrintMessage("  Ctrl+Shift-right-click a set icon to transfer other-set items.")
