@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.7"
+EMB.Version = "1.1.8"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -205,7 +205,7 @@ end
 -- Bump when the meaning of remembered variants changes. Memory written by
 -- older builds may attribute variants to the wrong sets (the broken 1.1.x
 -- ownership code), so it is discarded once per version bump.
-local VARIANT_MEMORY_VERSION = 3
+local VARIANT_MEMORY_VERSION = 4
 
 local function GetVariantMemory()
     if type(EquipmentManagerBankDB) ~= "table" then return nil end
@@ -236,19 +236,59 @@ local function RecordSetVariant(setID, invSlot, variantKey)
     end
 end
 
--- A verified transfer physically moved a variant: it now belongs to the
--- acting set, and any OTHER set still remembering it is stale (leftover
--- poison from broken builds or outdated swaps). Evict before recording so
--- memory stays single-owner and self-correcting.
-local function EvictVariantFromOtherSets(setID, variantKey)
-    if not setID or not variantKey then return end
+-- A verified transfer physically moved a variant at a slot: that slot now
+-- belongs to the acting set, and any OTHER set still remembering the same
+-- variant for the SAME slot is stale (poison from broken builds or outdated
+-- swaps). Claims at other slots are left alone: two sets may legitimately
+-- save the same variant in different slots (shared item pairs). Evict
+-- before recording so memory stays single-owner per slot and self-corrects.
+local function EvictVariantFromOtherSets(setID, invSlot, variantKey)
+    if not setID or not invSlot or not variantKey then return end
     local bySet = GetVariantMemory()
     if not bySet then return end
     for sid, perSet in pairs(bySet) do
-        if sid ~= setID then
-            for slot, key in pairs(perSet) do
-                if key == variantKey then
-                    perSet[slot] = nil
+        if sid ~= setID and perSet[invSlot] == variantKey then
+            perSet[invSlot] = nil
+        end
+    end
+end
+
+-- Learn each set's saved layout: Blizzard rewrites a set's recorded
+-- locations whenever it is saved, so a pointer that still verifies (its
+-- slot holds the item) reveals which variant the set saved there -
+-- including equipped pointers, which reveal the variant the set wore.
+-- Runs at login, on world entry, when the bank opens, and whenever sets
+-- change, closing the multi-slot gap where transfer memory alone cannot
+-- tell which of two same-ID variants a set saved in each slot.
+local function CaptureSavedVariants()
+    if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs
+        and C_EquipmentSet.GetItemIDs and C_EquipmentSet.GetItemLocations) then
+        return
+    end
+    for _, setID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
+        local okIDs, itemIDs = pcall(C_EquipmentSet.GetItemIDs, setID)
+        local okLocs, locations = pcall(C_EquipmentSet.GetItemLocations, setID)
+        if okIDs and itemIDs and okLocs and locations then
+            for invSlot = 1, 19 do
+                local itemID = itemIDs[invSlot]
+                local loc = locations[invSlot]
+                if itemID and itemID > 1 and loc and loc > 1 then
+                    local isPlayer, isBank, isBags, slot, bag, bankBag = UnpackLocation(loc)
+                    local variantKey = nil
+                    if isPlayer then
+                        if GetInventoryItemID("player", invSlot) == itemID then
+                            variantKey = GetItemVariantKey(GetInventoryItemLink("player", invSlot))
+                        end
+                    else
+                        local targetBag = isBank and bankBag or bag
+                        if targetBag and slot and Container.GetItemID(targetBag, slot) == itemID then
+                            variantKey = GetItemVariantKey(Container.GetItemLink(targetBag, slot))
+                        end
+                    end
+                    if variantKey then
+                        EvictVariantFromOtherSets(setID, invSlot, variantKey)
+                        RecordSetVariant(setID, invSlot, variantKey)
+                    end
                 end
             end
         end
@@ -541,23 +581,29 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, direct
         prep[sid] = p
     end
 
-    -- Variant a set other than sid remembers (any slot): neither a recorded
-    -- pointer nor a fallback pick may take a copy another set is known to
-    -- use - that is how the "moved the OTHER set's wand" bug happened. A
-    -- variant remembered by MORE than one set is corruption (broken builds
-    -- could write it): nobody may claim it confidently at all.
-    local memClaimant, memClaimantCount = {}, {}
+    -- Per-slot memory claims: neither a recorded pointer nor a fallback
+    -- pick may take a variant another set remembers for THIS slot - that is
+    -- how the "moved the OTHER set's wand" bug happened. Claims at other
+    -- slots never block: two sets may legitimately save the same variant in
+    -- different slots (shared item pairs). A variant remembered by MORE than
+    -- one set for the SAME slot is ambiguous (identical copies): nobody
+    -- claims it confidently, the remaining signals decide.
+    local claimantAt, countAt = {}, {}
     local bySet = GetVariantMemory()
     if bySet then
         for sid, perSet in pairs(bySet) do
-            for _, variantKey in pairs(perSet) do
-                memClaimantCount[variantKey] = (memClaimantCount[variantKey] or 0) + 1
-                memClaimant[variantKey] = memClaimant[variantKey] or sid
+            for slotKey, variantKey in pairs(perSet) do
+                claimantAt[slotKey] = claimantAt[slotKey] or {}
+                countAt[slotKey] = countAt[slotKey] or {}
+                claimantAt[slotKey][variantKey] = claimantAt[slotKey][variantKey] or sid
+                countAt[slotKey][variantKey] = (countAt[slotKey][variantKey] or 0) + 1
             end
         end
     end
+    local slotClaimant = claimantAt[invSlot] or {}
+    local slotCount = countAt[invSlot] or {}
     local function isMemoryPoisoned(variantKey)
-        return variantKey ~= nil and (memClaimantCount[variantKey] or 0) > 1
+        return variantKey ~= nil and (slotCount[variantKey] or 0) > 1
     end
 
     -- Recorded container pointers mapped to gathered copies.
@@ -681,7 +727,7 @@ local function ResolveSlotOwnership(setID, invSlot, itemID, usedBagSlots, direct
         if idx and not claims[sid] and not contested[idx] and not taken[idx] then
             local variant = copies[idx].variantKey
             if not isMemoryPoisoned(variant)
-                and not (variant and memClaimant[variant] and memClaimant[variant] ~= sid) then
+                and not (variant and slotClaimant[variant] and slotClaimant[variant] ~= sid) then
                 claim(sid, idx, true, "recorded")
             end
         end
@@ -867,7 +913,7 @@ local function ProcessNextTransfer()
             end
         end
         if moved and action.variantConfident then
-            EvictVariantFromOtherSets(action.setID, action.variantKey)
+            EvictVariantFromOtherSets(action.setID, action.invSlot, action.variantKey)
             RecordSetVariant(action.setID, action.invSlot, action.variantKey)
         end
     end
@@ -2095,6 +2141,7 @@ end
 eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
     if event == "PLAYER_LOGIN" then
         PrintMessage("EquipmentManagerBank " .. tostring(EMB.Version or "?") .. " loaded")
+        pcall(CaptureSavedVariants)
         HookEquipmentManagerPane()
         HookBankFrameVisibility()
         HookActionBarButtons()
@@ -2109,17 +2156,23 @@ eventFrame:SetScript("OnEvent", function(self, event, arg1, ...)
         HookActionBarButtons()
     elseif event == "BANKFRAME_OPENED" then
         isBankFrameOpen = true
+        pcall(CaptureSavedVariants)
         HookActionBarButtons()
     elseif event == "BANKFRAME_CLOSED" then
         isBankFrameOpen = false
         CancelTransfers(EMB.Strings.TransferInterruptedBankClosed)
         HookActionBarButtons()
-    elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "PLAYER_REGEN_ENABLED" or event == "PLAYER_ENTERING_WORLD" then
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        pcall(CaptureSavedVariants)
+        HookBankFrameVisibility()
+        HookActionBarButtons()
+    elseif event == "ACTIONBAR_SLOT_CHANGED" or event == "PLAYER_REGEN_ENABLED" then
         HookBankFrameVisibility()
         HookActionBarButtons()
     elseif event == "PLAYER_EQUIPMENT_CHANGED" or event == "EQUIPMENT_SWAP_FINISHED" or event == "EQUIPMENT_SETS_CHANGED" then
         if event == "EQUIPMENT_SETS_CHANGED" then
             pcall(PruneVariantMemory)
+            pcall(CaptureSavedVariants)
         end
         HookActionBarButtons()
     elseif event == "PLAYER_REGEN_DISABLED" then
