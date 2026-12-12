@@ -7,7 +7,7 @@ EquipmentManagerBank = EquipmentManagerBank or {}
 local EMB = EquipmentManagerBank
 
 EMB.Title = "Equipment Manager Bank"
-EMB.Version = "1.1.2"
+EMB.Version = "1.1.3"
 
 -- Outfitter-style string definitions
 EMB.Strings = {
@@ -293,45 +293,59 @@ local function NoteSetEquipIntent(setID)
     end
 end
 
--- Who owns the copy currently sitting in an equipped slot when two sets want
--- the same item ID there and no stronger signal (variant memory, worn flag,
+-- Who owns the copy currently sitting in an equipped slot when another set
+-- wants the same item ID there and no stronger signal (variant memory,
 -- recorded location) settles it? Pure function of global state so every set
 -- resolves to a DIFFERENT copy: the equipped copy can only satisfy one set,
 -- container copies the rest. Order of authority:
---   1. worn flags (isEquipped),
---   2. equip intent (which set this addon/UI equipped most recently),
+--   1. worn flags, but ONLY when they are unambiguous: if this set and a
+--      contender both report isEquipped (or neither does), the flags are
+--      unreliable (some server shims report every set as worn) and we fall
+--      through;
+--   2. equip intent (which set this addon/UI equipped most recently);
 --   3. deterministic fallback: the lower set ID keeps container copies.
 local function DecideEquippedOwner(setID, invSlot, itemID)
     if not (C_EquipmentSet and C_EquipmentSet.GetEquipmentSetIDs and C_EquipmentSet.GetItemIDs) then
         return nil
     end
-    local contender = nil
+    local okM, _, _, _, meWorn = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
+    meWorn = okM and meWorn and true or false
+
+    local contenderID = nil
+    local contenderWorn = false
+    local newestOtherIntent = nil
     for _, otherID in ipairs(C_EquipmentSet.GetEquipmentSetIDs() or {}) do
         if otherID ~= setID then
             local okO, otherIDs = pcall(C_EquipmentSet.GetItemIDs, otherID)
             if okO and otherIDs and otherIDs[invSlot] == itemID then
-                contender = contender or otherID
+                contenderID = contenderID or otherID
+                local okC, _, _, _, worn = pcall(C_EquipmentSet.GetEquipmentSetInfo, otherID)
+                if okC and worn then contenderWorn = true end
+                local intent = equipIntentAt[otherID]
+                if intent and (not newestOtherIntent or intent > newestOtherIntent) then
+                    newestOtherIntent = intent
+                end
             end
         end
     end
-    if not contender then return nil end
+    if not contenderID then return nil end
 
-    local okM, _, _, _, meWorn = pcall(C_EquipmentSet.GetEquipmentSetInfo, setID)
-    if okM and meWorn then return "me" end
-    local okC, _, _, _, contenderWorn = pcall(C_EquipmentSet.GetEquipmentSetInfo, contender)
-    if okC and contenderWorn then return "other" end
+    if meWorn and not contenderWorn then return "me" end
+    if contenderWorn and not meWorn then return "other" end
 
-    local meIntent, contenderIntent = equipIntentAt[setID], equipIntentAt[contender]
-    if meIntent and contenderIntent then
-        if meIntent > contenderIntent then return "me" end
+    -- Ambiguous worn flags (both or neither report worn): the most recently
+    -- equipped set owns the equipped copy.
+    local meIntent = equipIntentAt[setID]
+    if meIntent and newestOtherIntent then
+        if meIntent > newestOtherIntent then return "me" end
         return "other"
     elseif meIntent then
         return "me"
-    elseif contenderIntent then
+    elseif newestOtherIntent then
         return "other"
     end
 
-    if setID < contender then return "other" end
+    if setID < contenderID then return "other" end
     return "me"
 end
 
@@ -671,16 +685,6 @@ local function GetSetItems(setID)
                 -- transfers and equip swaps) is the strongest signal.
                 for _, cand in ipairs(candidates) do
                     if cand.variantKey == expectedVariant then
-                        chosen = cand
-                        confident = true
-                        break
-                    end
-                end
-            end
-            if not chosen and myIsEquipped then
-                -- This set is currently worn: the equipped copy is its own.
-                for _, cand in ipairs(candidates) do
-                    if cand.locationType == "player" then
                         chosen = cand
                         confident = true
                         break
